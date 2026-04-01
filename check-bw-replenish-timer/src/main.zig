@@ -1,0 +1,1470 @@
+const std = @import("std");
+const fs = std.fs;
+const mem = std.mem;
+const fmt = std.fmt;
+const posix = std.posix;
+const linux = std.os.linux;
+
+// ──────────────────────────────────────────────────────────────────────
+// Constants
+// ──────────────────────────────────────────────────────────────────────
+
+const EPOLLIN: u32 = 0x001;
+const EPOLLOUT: u32 = 0x004;
+const EPOLLET: u32 = 1 << 31;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_DEL: u32 = 2;
+
+const AF_NETLINK: u32 = 16;
+const SOCK_RAW: u32 = 3;
+const NETLINK_ROUTE: u32 = 0;
+const NETLINK_KOBJECT: u32 = 15;
+const NETLINK_GENERIC: u32 = 16;
+
+const WNOHANG: u32 = 1;
+
+// ──────────────────────────────────────────────────────────────────────
+// Types
+// ──────────────────────────────────────────────────────────────────────
+
+const CgroupVersion = enum { v1, v2, unknown };
+const TimerMode = enum { soft, hard, unknown };
+const PatchStatus = enum { applied, not_applied, not_applicable, indeterminate };
+
+const WorkerKind = enum(u8) {
+    epoll_churn = 0,
+    netlink_churn = 1,
+    fork_churn = 2,
+};
+
+const Config = struct {
+    cpu: u32 = 0,
+    quota: u32 = 2000,
+    period: u32 = 10000,
+    workers: u32 = 16,
+    fds: u32 = 1000,
+    rounds: u32 = 10,
+    run_secs: u32 = 30,
+    timeout_secs: u32 = 120,
+    skip_cgroup: bool = false,
+    json: bool = false,
+};
+
+const KernelInfo = struct {
+    version: [256]u8 = undefined,
+    version_len: usize = 0,
+    is_rt: bool = false,
+    preempt_model: [64]u8 = undefined,
+    preempt_model_len: usize = 0,
+    cfs_bandwidth_enabled: bool = false,
+    high_res_timers: bool = false,
+    hz: u32 = 0,
+    config_found: bool = false,
+};
+
+const CgroupInfo = struct {
+    version: CgroupVersion = .unknown,
+    cpu_cgroup_path: [512]u8 = undefined,
+    cpu_cgroup_path_len: usize = 0,
+};
+
+const TimerInfo = struct {
+    found: bool = false,
+    mode: TimerMode = .unknown,
+    count: u32 = 0,
+    raw_entries: [4096]u8 = undefined,
+    raw_entries_len: usize = 0,
+};
+
+// Shared memory between parent and forked children (via MAP_SHARED)
+const SharedState = extern struct {
+    ops: u64 = 0,
+    stop: u32 = 0,
+    stall: u32 = 0,
+};
+
+const RoundResult = struct {
+    total_ops: u64 = 0,
+    wall_time_ns: u64 = 0,
+    nr_periods: u64 = 0,
+    nr_throttled: u64 = 0,
+    throttled_time: u64 = 0,
+    stall_count: u32 = 0,
+    num_workers: u32 = 0,
+    num_epoll: u32 = 0,
+    num_netlink: u32 = 0,
+    num_fork: u32 = 0,
+    deadlocked: bool = false,
+    timer_mode: TimerMode = .unknown,
+};
+
+const SockaddrNl = extern struct {
+    family: u16 = AF_NETLINK,
+    pad: u16 = 0,
+    pid: u32 = 0,
+    groups: u32 = 0,
+};
+
+// ──────────────────────────────────────────────────────────────────────
+// Signal handling globals
+// ──────────────────────────────────────────────────────────────────────
+
+var g_interrupted: u32 = 0;
+var g_cgroup_base: [512]u8 = undefined;
+var g_cgroup_base_len: usize = 0;
+var g_cgroup_active: u32 = 0;
+
+fn sigintHandler(_: c_int) callconv(.c) void {
+    // Only set the flag — no file I/O here (not async-signal-safe).
+    // Cleanup happens in the main loop when it checks g_interrupted.
+    @atomicStore(u32, &g_interrupted, 1, .release);
+}
+
+// x86_64 restorer: calls rt_sigreturn so the kernel can unwind the signal frame
+fn sigreturnRestorer() callconv(.naked) noreturn {
+    @setRuntimeSafety(false);
+    asm volatile (
+        \\mov $15, %%rax
+        \\syscall
+    );
+}
+
+fn installSignalHandler() void {
+    const SIGINT = 2;
+    const SA_RESTART: usize = 0x10000000;
+    const SA_RESTORER: usize = 0x04000000;
+
+    // Kernel struct sigaction layout for x86_64:
+    //   sa_handler  (8 bytes)
+    //   sa_flags    (8 bytes, unsigned long)
+    //   sa_restorer (8 bytes)
+    //   sa_mask     (128 bytes)
+    const KSigaction = extern struct {
+        handler: *const fn (c_int) callconv(.c) void,
+        flags: usize,
+        restorer: *const fn () callconv(.naked) noreturn,
+        mask: [128 / @sizeOf(usize)]usize,
+    };
+    var sa = KSigaction{
+        .handler = &sigintHandler,
+        .flags = SA_RESTART | SA_RESTORER,
+        .restorer = &sigreturnRestorer,
+        .mask = .{0} ** (128 / @sizeOf(usize)),
+    };
+    _ = linux.syscall4(.rt_sigaction, SIGINT, @intFromPtr(&sa), 0, 8);
+    _ = &sa;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Helpers
+// ──────────────────────────────────────────────────────────────────────
+
+fn readFileIntoBuffer(path: []const u8, buf: []u8) !usize {
+    const file = try fs.openFileAbsolute(path, .{});
+    defer file.close();
+    return try file.readAll(buf);
+}
+
+fn trimWs(s: []const u8) []const u8 {
+    return mem.trim(u8, s, &[_]u8{ ' ', '\n', '\r', '\t' });
+}
+
+fn writeSysfs(path: []const u8, data: []const u8) !void {
+    const file = try fs.openFileAbsolute(path, .{ .mode = .write_only });
+    defer file.close();
+    _ = try file.writeAll(data);
+}
+
+fn buildPath(buf: []u8, parts: []const []const u8) ![]const u8 {
+    var pos: usize = 0;
+    for (parts, 0..) |part, i| {
+        if (pos + part.len + 1 > buf.len) return error.NoSpaceLeft;
+        @memcpy(buf[pos .. pos + part.len], part);
+        pos += part.len;
+        if (i < parts.len - 1) {
+            buf[pos] = '/';
+            pos += 1;
+        }
+    }
+    return buf[0..pos];
+}
+
+fn isErr(rc: usize) bool {
+    return rc > std.math.maxInt(isize);
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Shared memory via mmap
+// ──────────────────────────────────────────────────────────────────────
+
+fn mmapShared() ?*SharedState {
+    const rc = linux.mmap(
+        null,
+        4096,
+        linux.PROT.READ | linux.PROT.WRITE,
+        .{ .TYPE = .SHARED, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (isErr(rc)) return null;
+    const ptr: [*]u8 = @ptrFromInt(rc);
+    const state: *SharedState = @alignCast(@ptrCast(ptr));
+    state.* = .{ .ops = 0, .stop = 0, .stall = 0 };
+    return state;
+}
+
+fn munmapShared(state: *SharedState) void {
+    _ = linux.munmap(@alignCast(@ptrCast(state)), 4096);
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// CPU affinity
+// ──────────────────────────────────────────────────────────────────────
+
+fn setCpuAffinity(cpu: u32) void {
+    var mask = [_]usize{0} ** (@typeInfo(linux.cpu_set_t).array.len);
+    const word_idx = cpu / (@sizeOf(usize) * 8);
+    const bit_idx: std.math.Log2Int(usize) = @intCast(cpu % (@sizeOf(usize) * 8));
+    if (word_idx < mask.len) {
+        mask[word_idx] = @as(usize, 1) << bit_idx;
+    }
+    linux.sched_setaffinity(0, &mask) catch {};
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Kernel detection
+// ──────────────────────────────────────────────────────────────────────
+
+fn detectKernel() KernelInfo {
+    var info = KernelInfo{};
+
+    var buf: [256]u8 = undefined;
+    if (readFileIntoBuffer("/proc/version", &buf)) |n| {
+        @memcpy(info.version[0..n], buf[0..n]);
+        info.version_len = n;
+    } else |_| {}
+
+    var config_buf: [256 * 1024]u8 = undefined;
+    var config_data: []const u8 = &.{};
+
+    var uname_buf: [128]u8 = undefined;
+    if (readFileIntoBuffer("/proc/sys/kernel/osrelease", &uname_buf)) |n| {
+        const release = trimWs(uname_buf[0..n]);
+        var path_buf: [256]u8 = undefined;
+        const config_path = fmt.bufPrint(&path_buf, "/boot/config-{s}", .{release}) catch "/boot/config";
+        if (readFileIntoBuffer(config_path, &config_buf)) |cn| {
+            config_data = config_buf[0..cn];
+        } else |_| {}
+    } else |_| {}
+
+    if (config_data.len > 0) {
+        info.config_found = true;
+        info.is_rt = mem.indexOf(u8, config_data, "CONFIG_PREEMPT_RT=y") != null;
+        info.cfs_bandwidth_enabled = mem.indexOf(u8, config_data, "CONFIG_CFS_BANDWIDTH=y") != null;
+        info.high_res_timers = mem.indexOf(u8, config_data, "CONFIG_HIGH_RES_TIMERS=y") != null;
+
+        const label = if (info.is_rt)
+            "PREEMPT_RT"
+        else if (mem.indexOf(u8, config_data, "CONFIG_PREEMPT_DYNAMIC=y") != null)
+            "PREEMPT_DYNAMIC"
+        else if (mem.indexOf(u8, config_data, "CONFIG_PREEMPT=y") != null)
+            "PREEMPT"
+        else
+            "NONE/VOLUNTARY";
+
+        @memcpy(info.preempt_model[0..label.len], label);
+        info.preempt_model_len = label.len;
+
+        if (mem.indexOf(u8, config_data, "CONFIG_HZ=")) |idx| {
+            const start = idx + "CONFIG_HZ=".len;
+            var end = start;
+            while (end < config_data.len and config_data[end] != '\n') : (end += 1) {}
+            info.hz = fmt.parseInt(u32, config_data[start..end], 10) catch 0;
+        }
+    }
+
+    var rt_buf: [8]u8 = undefined;
+    if (readFileIntoBuffer("/sys/kernel/realtime", &rt_buf)) |n| {
+        if (mem.eql(u8, trimWs(rt_buf[0..n]), "1")) info.is_rt = true;
+    } else |_| {}
+
+    return info;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Cgroup detection
+// ──────────────────────────────────────────────────────────────────────
+
+fn detectCgroup() CgroupInfo {
+    var info = CgroupInfo{};
+    var mounts_buf: [16384]u8 = undefined;
+    const n = readFileIntoBuffer("/proc/mounts", &mounts_buf) catch return info;
+    const mounts = mounts_buf[0..n];
+
+    const has_v1_cpu = mem.indexOf(u8, mounts, "cgroup ") != null;
+    const has_v2 = mem.indexOf(u8, mounts, "cgroup2 ") != null;
+
+    // Prefer v1 when both are present (hybrid setup) — CFS bandwidth lives on v1
+    if (has_v1_cpu) {
+        var lines = mem.splitScalar(u8, mounts, '\n');
+        while (lines.next()) |line| {
+            if (mem.indexOf(u8, line, "cgroup") != null and mem.indexOf(u8, line, "cgroup2") == null and (mem.indexOf(u8, line, "cpu,cpuacct") != null or mem.indexOf(u8, line, ",cpu ") != null or mem.indexOf(u8, line, ",cpu,") != null)) {
+                info.version = .v1;
+                var fields = mem.splitScalar(u8, line, ' ');
+                _ = fields.next();
+                if (fields.next()) |mp| {
+                    const len = @min(mp.len, info.cpu_cgroup_path.len);
+                    @memcpy(info.cpu_cgroup_path[0..len], mp[0..len]);
+                    info.cpu_cgroup_path_len = len;
+                }
+                break;
+            }
+        }
+        if (info.version == .v1 and info.cpu_cgroup_path_len == 0) {
+            const p = "/sys/fs/cgroup/cpu";
+            @memcpy(info.cpu_cgroup_path[0..p.len], p);
+            info.cpu_cgroup_path_len = p.len;
+        }
+    }
+
+    // Fall back to v2 if no v1 cpu controller found
+    if (info.version == .unknown and has_v2) {
+        info.version = .v2;
+        var lines = mem.splitScalar(u8, mounts, '\n');
+        while (lines.next()) |line| {
+            if (mem.indexOf(u8, line, "cgroup2") != null) {
+                var fields = mem.splitScalar(u8, line, ' ');
+                _ = fields.next();
+                if (fields.next()) |mp| {
+                    const len = @min(mp.len, info.cpu_cgroup_path.len);
+                    @memcpy(info.cpu_cgroup_path[0..len], mp[0..len]);
+                    info.cpu_cgroup_path_len = len;
+                }
+                break;
+            }
+        }
+        if (info.cpu_cgroup_path_len == 0) {
+            const p = "/sys/fs/cgroup";
+            @memcpy(info.cpu_cgroup_path[0..p.len], p);
+            info.cpu_cgroup_path_len = p.len;
+        }
+    }
+    return info;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Timer detection from /proc/timer_list
+// ──────────────────────────────────────────────────────────────────────
+
+fn detectTimerMode() TimerInfo {
+    var info = TimerInfo{};
+    var buf: [256 * 1024]u8 = undefined;
+    const n = readFileIntoBuffer("/proc/timer_list", &buf) catch return info;
+    const data = buf[0..n];
+    var lines = mem.splitScalar(u8, data, '\n');
+    var soft_count: u32 = 0;
+    var hard_count: u32 = 0;
+
+    while (lines.next()) |line| {
+        if (mem.indexOf(u8, line, "sched_cfs_period_timer") != null) {
+            info.found = true;
+            const copy_len = @min(line.len, info.raw_entries.len - info.raw_entries_len);
+            if (copy_len > 0) {
+                @memcpy(info.raw_entries[info.raw_entries_len .. info.raw_entries_len + copy_len], line[0..copy_len]);
+                info.raw_entries_len += copy_len;
+                if (info.raw_entries_len < info.raw_entries.len) {
+                    info.raw_entries[info.raw_entries_len] = '\n';
+                    info.raw_entries_len += 1;
+                }
+            }
+            if (mem.indexOf(u8, line, ", S:") != null) soft_count += 1;
+            if (mem.indexOf(u8, line, ", H:") != null) hard_count += 1;
+            info.count += 1;
+        }
+    }
+
+    if (hard_count > 0 and soft_count == 0) info.mode = .hard else if (soft_count > 0) info.mode = .soft;
+    return info;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Cgroup management
+// ──────────────────────────────────────────────────────────────────────
+
+const TEST_CGROUP = "cfs_bw_replenish_test";
+
+fn setupTestCgroup(base: []const u8, ver: CgroupVersion, quota: u32, period: u32) !void {
+    var dir_buf: [512]u8 = undefined;
+    const dir = try buildPath(&dir_buf, &.{ base, TEST_CGROUP });
+    fs.makeDirAbsolute(dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
+
+    if (ver == .v2) {
+        var sub_buf: [512]u8 = undefined;
+        const sub = try buildPath(&sub_buf, &.{ base, "cgroup.subtree_control" });
+        writeSysfs(sub, "+cpu") catch {};
+
+        var max_buf: [512]u8 = undefined;
+        const max_path = try buildPath(&max_buf, &.{ dir, "cpu.max" });
+        var val_buf: [64]u8 = undefined;
+        const val = fmt.bufPrint(&val_buf, "{d} {d}", .{ quota, period }) catch return error.NoSpaceLeft;
+        try writeSysfs(max_path, val);
+    } else {
+        var q_buf: [512]u8 = undefined;
+        const q_path = try buildPath(&q_buf, &.{ dir, "cpu.cfs_quota_us" });
+        var qv_buf: [32]u8 = undefined;
+        try writeSysfs(q_path, fmt.bufPrint(&qv_buf, "{d}", .{quota}) catch return error.NoSpaceLeft);
+
+        var p_buf: [512]u8 = undefined;
+        const p_path = try buildPath(&p_buf, &.{ dir, "cpu.cfs_period_us" });
+        var pv_buf: [32]u8 = undefined;
+        try writeSysfs(p_path, fmt.bufPrint(&pv_buf, "{d}", .{period}) catch return error.NoSpaceLeft);
+    }
+}
+
+fn addPidToCgroup(base: []const u8, pid: i32) !void {
+    var pid_buf: [32]u8 = undefined;
+    const pid_str = fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return error.NoSpaceLeft;
+    var path_buf: [512]u8 = undefined;
+    const procs = try buildPath(&path_buf, &.{ base, TEST_CGROUP, "cgroup.procs" });
+    writeSysfs(procs, pid_str) catch {
+        var t_buf: [512]u8 = undefined;
+        const tasks = try buildPath(&t_buf, &.{ base, TEST_CGROUP, "tasks" });
+        try writeSysfs(tasks, pid_str);
+    };
+}
+
+fn movePidToRoot(base: []const u8, pid: i32) void {
+    var pid_buf: [32]u8 = undefined;
+    const pid_str = fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return;
+    var path_buf: [512]u8 = undefined;
+    const procs = buildPath(&path_buf, &.{ base, "cgroup.procs" }) catch return;
+    writeSysfs(procs, pid_str) catch {};
+}
+
+const ThrottleStats = struct { nr_periods: u64 = 0, nr_throttled: u64 = 0, throttled_time: u64 = 0 };
+
+fn readThrottleStats(base: []const u8, ver: CgroupVersion) ThrottleStats {
+    var r = ThrottleStats{};
+    var sp_buf: [512]u8 = undefined;
+    const sp = buildPath(&sp_buf, &.{ base, TEST_CGROUP, "cpu.stat" }) catch return r;
+    var buf: [4096]u8 = undefined;
+    const n = readFileIntoBuffer(sp, &buf) catch return r;
+    const tkey = if (ver == .v2) "throttled_usec " else "throttled_time ";
+    var lines = mem.splitScalar(u8, buf[0..n], '\n');
+    while (lines.next()) |line| {
+        if (mem.startsWith(u8, line, "nr_throttled "))
+            r.nr_throttled = fmt.parseInt(u64, line["nr_throttled ".len..], 10) catch 0
+        else if (mem.startsWith(u8, line, tkey))
+            r.throttled_time = fmt.parseInt(u64, line[tkey.len..], 10) catch 0
+        else if (mem.startsWith(u8, line, "nr_periods "))
+            r.nr_periods = fmt.parseInt(u64, line["nr_periods ".len..], 10) catch 0;
+    }
+    return r;
+}
+
+fn cleanupTestCgroup(base: []const u8) void {
+    var d_buf: [512]u8 = undefined;
+    const d = buildPath(&d_buf, &.{ base, TEST_CGROUP }) catch return;
+    fs.deleteDirAbsolute(d) catch {};
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Child worker: epoll churn (reproduces ep->lock contention)
+//
+// Strategy for triggering the deadlock on PREEMPT_RT:
+//
+// The deadlock requires a task to be throttled by CFS bandwidth while
+// holding (or waiting for) ep->lock, preventing ksoftirqd from running
+// sched_cfs_period_timer to replenish the quota.
+//
+// We use three worker roles on the SAME CPU:
+//   - Mutators: rapid epoll_ctl ADD/DEL (takes ep->lock write)
+//   - Waiters:  epoll_wait with timeout (holds ep->lock read during check)
+//   - Writers:  write to pipes to trigger ep_poll_callback (ep->lock read)
+//
+// All workers are in the throttled cgroup, so they get throttled frequently.
+// When a mutator is throttled while the kernel is inside ep_insert/ep_remove
+// (holding ep->lock write), other tasks waiting for ep->lock pile up,
+// and ksoftirqd (which runs sched_cfs_period_timer on RT) cannot get
+// scheduled on the pinned CPU -> deadlock.
+// ──────────────────────────────────────────────────────────────────────
+
+fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u32) noreturn {
+    setCpuAffinity(cpu);
+    _ = linux.unshare(linux.CLONE.NEWCGROUP);
+
+    // Determine role based on PID: mix of mutators, waiters, and writers
+    const pid = linux.getpid();
+    const role = @as(u32, @intCast(@as(u64, @bitCast(@as(i64, pid))) % 3));
+
+    // Create per-worker pipe pairs
+    const max_fds = @min(num_fds, 1000);
+    var pipe_r: [1000]i32 = undefined;
+    var pipe_w: [1000]i32 = undefined;
+    var actual: u32 = 0;
+
+    for (0..max_fds) |i| {
+        var p: [2]i32 = undefined;
+        if (!isErr(linux.pipe2(&p, .{}))) {
+            pipe_r[i] = p[0];
+            pipe_w[i] = p[1];
+            actual += 1;
+        } else break;
+    }
+
+    if (actual == 0) linux.exit(1);
+
+    var ev: linux.epoll_event = .{ .events = EPOLLIN | EPOLLET, .data = .{ .fd = 0 } };
+    var ev_buf: [64]linux.epoll_event = undefined;
+
+    switch (role) {
+        0 => {
+            // MUTATOR: rapid ADD/DEL cycles — holds ep->lock WRITE briefly but often
+            // Goal: be throttled while inside epoll_ctl (holding ep->lock)
+            while (@atomicLoad(u32, &shared.stop, .acquire) == 0) {
+                // ADD all fds in a tight loop — each takes ep->lock write
+                for (0..actual) |i| {
+                    ev.data.fd = pipe_r[i];
+                    _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_ADD, pipe_r[i], &ev);
+                    _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+                }
+                // DEL all — each takes ep->lock write
+                for (0..actual) |i| {
+                    _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_DEL, pipe_r[i], null);
+                    _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+                }
+            }
+        },
+        1 => {
+            // WAITER: blocking epoll_wait — holds ep->lock read during entry/exit
+            // and keeps the task scheduled on the CPU, competing with ksoftirqd
+            for (0..actual) |i| {
+                ev.data.fd = pipe_r[i];
+                _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_ADD, pipe_r[i], &ev);
+            }
+            while (@atomicLoad(u32, &shared.stop, .acquire) == 0) {
+                _ = linux.epoll_wait(shared_epfd, &ev_buf, 64, 100);
+                _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+                var drain: [64]u8 = undefined;
+                for (0..actual) |i| {
+                    _ = linux.syscall3(.read, @as(usize, @bitCast(@as(isize, pipe_r[i]))), @intFromPtr(&drain), 64);
+                }
+            }
+            for (0..actual) |i| {
+                _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_DEL, pipe_r[i], null);
+            }
+        },
+        else => {
+            // WRITER: write to pipes to trigger ep_poll_callback (ep->lock read)
+            for (0..actual) |i| {
+                ev.data.fd = pipe_r[i];
+                _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_ADD, pipe_r[i], &ev);
+            }
+            const byte = [1]u8{42};
+            while (@atomicLoad(u32, &shared.stop, .acquire) == 0) {
+                for (0..actual) |i| {
+                    _ = linux.syscall3(.write, @as(usize, @bitCast(@as(isize, pipe_w[i]))), @intFromPtr(&byte), 1);
+                    _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+                }
+                var drain: [64]u8 = undefined;
+                for (0..actual) |i| {
+                    _ = linux.syscall3(.read, @as(usize, @bitCast(@as(isize, pipe_r[i]))), @intFromPtr(&drain), 64);
+                }
+                for (0..5) |_| {
+                    _ = linux.epoll_wait(shared_epfd, &ev_buf, 64, 0);
+                    _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+                    if (@atomicLoad(u32, &shared.stop, .acquire) != 0) break;
+                }
+            }
+            for (0..actual) |i| {
+                _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_DEL, pipe_r[i], null);
+            }
+        },
+    }
+
+    for (0..actual) |i| {
+        _ = linux.close(pipe_r[i]);
+        _ = linux.close(pipe_w[i]);
+    }
+    linux.exit(0);
+}
+
+// ──────────────────────────────────────────────────────────────────────
+
+fn workerNetlinkChurn(shared: *SharedState, shared_epfd: i32, cpu: u32) noreturn {
+    setCpuAffinity(cpu);
+    _ = linux.unshare(linux.CLONE.NEWCGROUP);
+
+    const protocols = [_]u32{ NETLINK_ROUTE, NETLINK_KOBJECT, NETLINK_GENERIC };
+
+    while (@atomicLoad(u32, &shared.stop, .acquire) == 0) {
+        for (protocols) |proto| {
+            if (@atomicLoad(u32, &shared.stop, .acquire) != 0) break;
+
+            const rc = linux.socket(AF_NETLINK, SOCK_RAW, proto);
+            if (isErr(rc)) continue;
+            const fd: i32 = @intCast(rc);
+
+            // Bind → takes nl_table_lock
+            var sa = SockaddrNl{};
+            _ = linux.bind(fd, @ptrCast(&sa), @sizeOf(SockaddrNl));
+            _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+
+            // Brief epoll registration → cross-lock contention
+            var ev: linux.epoll_event = .{ .events = EPOLLIN, .data = .{ .fd = fd } };
+            _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_ADD, fd, &ev);
+            _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_DEL, fd, null);
+            _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+
+            _ = linux.close(fd);
+        }
+    }
+    linux.exit(0);
+}
+
+
+// ──────────────────────────────────────────────────────────────────────
+// Child worker: fork churn (reproduces tasklist_lock contention)
+//
+// On PREEMPT_RT, tasklist_lock is a rwlock which becomes rwsem (no PI
+// for readers). fork() takes tasklist_lock write, exit() takes it write.
+// If a task is throttled while holding tasklist_lock, ksoftirqd may be
+// unable to run sched_cfs_period_timer if it needs tasklist_lock.
+//
+// Additionally exercises mmap_lock (rwsem) and various VFS locks
+// through the process creation/teardown path.
+// ──────────────────────────────────────────────────────────────────────
+
+fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
+    setCpuAffinity(cpu);
+    _ = linux.unshare(linux.CLONE.NEWCGROUP);
+
+    while (@atomicLoad(u32, &shared.stop, .acquire) == 0) {
+        const pid = linux.fork();
+        if (pid == 0) {
+            // Child: do a tiny bit of work to exercise mmap_lock, then exit
+            // mmap() + munmap() takes mmap_lock write (rwsem, no PI on RT)
+            const rc = linux.mmap(null, 4096, linux.PROT.READ | linux.PROT.WRITE,
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            if (rc != std.math.maxInt(usize)) {
+                _ = linux.munmap(@ptrFromInt(rc), 4096);
+            }
+            linux.exit(0);
+        }
+        if (!isErr(pid)) {
+            // Reap child immediately — waitpid also touches tasklist_lock
+            var status: u32 = 0;
+            _ = linux.waitpid(@intCast(pid), &status, 0);
+            _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
+        }
+    }
+    linux.exit(0);
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Round execution: fork workers, monitor for stalls, collect results
+// ──────────────────────────────────────────────────────────────────────
+
+fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared: *SharedState) RoundResult {
+    var result = RoundResult{};
+
+    // Reset shared state
+    @atomicStore(u64, &shared.ops, 0, .release);
+    @atomicStore(u32, &shared.stop, 0, .release);
+    @atomicStore(u32, &shared.stall, 0, .release);
+
+    // Create shared epoll fd (inherited by all children)
+    const epoll_rc = linux.epoll_create1(0);
+    if (isErr(epoll_rc)) return result;
+    const shared_epfd: i32 = @intCast(epoll_rc);
+
+    // Create go-signal pipe: children block on read; parent closes write to start all
+    var go_pipe: [2]i32 = undefined;
+    if (isErr(linux.pipe2(&go_pipe, .{}))) {
+        _ = linux.close(shared_epfd);
+        return result;
+    }
+
+    // Read throttle stats before
+    const before = readThrottleStats(cgroup_base, cg_ver);
+
+    // Fork workers — split into epoll, netlink, and fork churn
+    const fork_workers: u32 = @min(8, cfg.workers / 4 + 1);
+    const netlink_workers: u32 = @min(4, cfg.workers / 8 + 1);
+    const epoll_workers: u32 = if (cfg.workers > fork_workers + netlink_workers) cfg.workers - fork_workers - netlink_workers else 1;
+    const total_workers = epoll_workers + netlink_workers + fork_workers;
+    result.num_workers = total_workers;
+    result.num_epoll = epoll_workers;
+    result.num_netlink = netlink_workers;
+    result.num_fork = fork_workers;
+
+    var child_pids: [128]i32 = undefined;
+    var num_children: u32 = 0;
+
+    // Fork epoll churn workers
+    for (0..epoll_workers) |_| {
+        if (num_children >= 128) break;
+        const pid_rc = linux.fork();
+        if (pid_rc == 0) {
+            // Child: close write end of go pipe, wait for go signal
+            _ = linux.close(go_pipe[1]);
+            var go_buf: [1]u8 = undefined;
+            const go_file = fs.File{ .handle = go_pipe[0] };
+            _ = go_file.readAll(&go_buf) catch {};
+            _ = linux.close(go_pipe[0]);
+            workerEpollChurn(shared, shared_epfd, cfg.cpu, cfg.fds);
+        }
+        if (isErr(pid_rc)) continue;
+        const child_pid: i32 = @intCast(pid_rc);
+        child_pids[num_children] = child_pid;
+        num_children += 1;
+
+        // Add child to throttled cgroup
+        addPidToCgroup(cgroup_base, child_pid) catch {
+            _ = linux.kill(child_pid, 9);
+            num_children -= 1;
+        };
+    }
+
+    // Fork netlink churn workers
+    for (0..netlink_workers) |_| {
+        if (num_children >= 128) break;
+        const pid_rc = linux.fork();
+        if (pid_rc == 0) {
+            _ = linux.close(go_pipe[1]);
+            var go_buf: [1]u8 = undefined;
+            const go_file = fs.File{ .handle = go_pipe[0] };
+            _ = go_file.readAll(&go_buf) catch {};
+            _ = linux.close(go_pipe[0]);
+            workerNetlinkChurn(shared, shared_epfd, cfg.cpu);
+        }
+        if (isErr(pid_rc)) continue;
+        const child_pid: i32 = @intCast(pid_rc);
+        child_pids[num_children] = child_pid;
+        num_children += 1;
+
+        addPidToCgroup(cgroup_base, child_pid) catch {
+            _ = linux.kill(child_pid, 9);
+            num_children -= 1;
+        };
+    }
+
+    // Fork fork-churn workers (tasklist_lock + mmap_lock contention)
+    for (0..fork_workers) |_| {
+        if (num_children >= 128) break;
+        const pid_rc = linux.fork();
+        if (pid_rc == 0) {
+            _ = linux.close(go_pipe[1]);
+            var go_buf: [1]u8 = undefined;
+            const go_file = fs.File{ .handle = go_pipe[0] };
+            _ = go_file.readAll(&go_buf) catch {};
+            _ = linux.close(go_pipe[0]);
+            workerForkChurn(shared, cfg.cpu);
+        }
+        if (isErr(pid_rc)) continue;
+        const child_pid: i32 = @intCast(pid_rc);
+        child_pids[num_children] = child_pid;
+        num_children += 1;
+
+        addPidToCgroup(cgroup_base, child_pid) catch {
+            _ = linux.kill(child_pid, 9);
+            num_children -= 1;
+        };
+    }
+
+    // Start all workers: close write end of go pipe → children get EOF
+    const start_time = std.time.nanoTimestamp();
+    _ = linux.close(go_pipe[1]);
+    _ = linux.close(go_pipe[0]);
+
+    // Monitor loop: check ops throughput, detect stalls, sample timer_list
+    var last_ops: u64 = 0;
+    var stall_count: u32 = 0;
+    var timer_sampled = false;
+    const run_ns: i128 = @as(i128, cfg.run_secs) * 1_000_000_000;
+    const timeout_ns: i128 = @as(i128, cfg.timeout_secs) * 1_000_000_000;
+
+    // stderr for live progress (doesn't interfere with stdout table)
+    const stderr_file = fs.File{ .handle = posix.STDERR_FILENO };
+    var stderr_buf: [512]u8 = undefined;
+    var stderr_writer = stderr_file.writer(&stderr_buf);
+    const sw = &stderr_writer.interface;
+
+    while (true) {
+        // Sleep 2 seconds
+        var ts = linux.timespec{ .sec = 2, .nsec = 0 };
+        _ = linux.nanosleep(&ts, null);
+
+        const now = std.time.nanoTimestamp();
+        const elapsed = now - start_time;
+        const elapsed_secs: u64 = @intCast(@divTrunc(elapsed, 1_000_000_000));
+
+        const cur_ops = @atomicLoad(u64, &shared.ops, .acquire);
+        const delta_ops = cur_ops -| last_ops;
+        const delta_ops_s = delta_ops / 2; // 2-second interval
+
+        // Live progress on stderr
+        sw.print("\r\x1b[K  {s}[{d}s]{s} ops={d}  Δ={d}/s  timer={s}", .{
+            DIM,
+            elapsed_secs,
+            RST,
+            cur_ops,
+            delta_ops_s,
+            if (timer_sampled) switch (result.timer_mode) {
+                .hard => GRN ++ "HARD" ++ RST,
+                .soft => YEL ++ "SOFT" ++ RST,
+                .unknown => DIM ++ "?" ++ RST,
+            } else DIM ++ "..." ++ RST,
+        }) catch {};
+        sw.flush() catch {};
+
+        // Sample /proc/timer_list while cgroup is active and workers are throttled
+        // This is the only reliable window to observe sched_cfs_period_timer
+        // Retry every iteration — timer may appear/disappear between samples
+        if (cur_ops > 100) {
+            const ti = detectTimerMode();
+            if (ti.found) {
+                result.timer_mode = ti.mode;
+                timer_sampled = true;
+            }
+        }
+
+        if (cur_ops == last_ops and cur_ops > 0) {
+            stall_count += 1;
+            if (stall_count >= 3) {
+                // No progress for 6+ seconds = deadlock/stall
+                result.deadlocked = true;
+                break;
+            }
+        } else {
+            stall_count = 0;
+        }
+        last_ops = cur_ops;
+
+        // Early exit on SIGINT
+        if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) break;
+
+        if (elapsed >= run_ns) break;
+        if (elapsed >= timeout_ns) {
+            if (cur_ops == last_ops) result.deadlocked = true;
+            break;
+        }
+    }
+    // Clear progress line
+    sw.print("\r\x1b[K", .{}) catch {};
+    sw.flush() catch {};
+
+    result.stall_count = stall_count;
+    result.total_ops = @atomicLoad(u64, &shared.ops, .acquire);
+
+    const end_time = std.time.nanoTimestamp();
+    result.wall_time_ns = @intCast(end_time - start_time);
+
+    // Stop workers
+    @atomicStore(u32, &shared.stop, 1, .release);
+
+    // Brief wait then kill stragglers
+    var wait_ts = linux.timespec{ .sec = 0, .nsec = 500_000_000 };
+    _ = linux.nanosleep(&wait_ts, null);
+
+    for (0..num_children) |i| {
+        var status: u32 = 0;
+        const wr = linux.waitpid(child_pids[i], &status, WNOHANG);
+        if (wr == 0) {
+            // Still running → kill
+            _ = linux.kill(child_pids[i], 15); // SIGTERM
+        }
+    }
+
+    wait_ts = linux.timespec{ .sec = 0, .nsec = 200_000_000 };
+    _ = linux.nanosleep(&wait_ts, null);
+
+    for (0..num_children) |i| {
+        var status: u32 = 0;
+        const wr = linux.waitpid(child_pids[i], &status, WNOHANG);
+        if (wr == 0) {
+            _ = linux.kill(child_pids[i], 9); // SIGKILL
+            _ = linux.waitpid(child_pids[i], &status, 0);
+        }
+    }
+
+    // Move any leftover PIDs out of cgroup
+    for (0..num_children) |i| {
+        movePidToRoot(cgroup_base, child_pids[i]);
+    }
+
+    // Read throttle stats after
+    const after = readThrottleStats(cgroup_base, cg_ver);
+    result.nr_periods = after.nr_periods -| before.nr_periods;
+    result.nr_throttled = after.nr_throttled -| before.nr_throttled;
+    result.throttled_time = after.throttled_time -| before.throttled_time;
+
+    _ = linux.close(shared_epfd);
+    return result;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Patch status
+// ──────────────────────────────────────────────────────────────────────
+
+fn determinePatchStatus(kernel: *const KernelInfo, timer: *const TimerInfo) PatchStatus {
+    if (!kernel.cfs_bandwidth_enabled) return .not_applicable;
+    if (!timer.found) return .indeterminate;
+    return switch (timer.mode) {
+        .hard => .applied,
+        .soft => .not_applied,
+        .unknown => .indeterminate,
+    };
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// CLI arg parsing
+// ──────────────────────────────────────────────────────────────────────
+
+fn parseArgs() Config {
+    var cfg = Config{};
+    const argv = std.os.argv;
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = mem.span(argv[i]);
+        if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h")) {
+            const file = fs.File{ .handle = posix.STDOUT_FILENO };
+            var buf: [4096]u8 = undefined;
+            var writer = file.writer(&buf);
+            const w = &writer.interface;
+            w.print("Usage: check-bw-replenish-timer [OPTIONS]\n\n", .{}) catch {};
+            w.print("Options:\n", .{}) catch {};
+            w.print("  --cpu N          CPU to pin workers to (default: 0)\n", .{}) catch {};
+            w.print("  --quota N        CFS bandwidth quota in us (default: 2000)\n", .{}) catch {};
+            w.print("  --period N       CFS bandwidth period in us (default: 10000)\n", .{}) catch {};
+            w.print("  --workers N      Number of worker processes (default: 16)\n", .{}) catch {};
+            w.print("  --fds N          Pipe fds per epoll worker (default: 1000)\n", .{}) catch {};
+            w.print("  --rounds N       Number of test rounds (default: 10)\n", .{}) catch {};
+            w.print("  --run N          Seconds per round (default: 30)\n", .{}) catch {};
+            w.print("  --timeout N      Timeout per round in seconds (default: 120)\n", .{}) catch {};
+            w.print("  --skip-cgroup    Skip cgroup setup (baseline mode)\n", .{}) catch {};
+            w.print("  --json           Output results as JSON (for CI/CD)\n", .{}) catch {};
+            w.print("  --help           Show this help\n", .{}) catch {};
+            w.flush() catch {};
+            linux.exit(0);
+        } else if (mem.eql(u8, arg, "--skip-cgroup")) {
+            cfg.skip_cgroup = true;
+        } else if (mem.eql(u8, arg, "--json")) {
+            cfg.json = true;
+        } else if (i + 1 < argv.len) {
+            const val = mem.span(argv[i + 1]);
+            const num = fmt.parseInt(u32, val, 10) catch continue;
+            if (mem.eql(u8, arg, "--cpu")) {
+                cfg.cpu = num;
+            } else if (mem.eql(u8, arg, "--quota")) {
+                cfg.quota = num;
+            } else if (mem.eql(u8, arg, "--period")) {
+                cfg.period = num;
+            } else if (mem.eql(u8, arg, "--workers")) {
+                cfg.workers = num;
+            } else if (mem.eql(u8, arg, "--fds")) {
+                cfg.fds = num;
+            } else if (mem.eql(u8, arg, "--rounds")) {
+                cfg.rounds = num;
+            } else if (mem.eql(u8, arg, "--run")) {
+                cfg.run_secs = num;
+            } else if (mem.eql(u8, arg, "--timeout")) {
+                cfg.timeout_secs = num;
+            } else continue;
+            i += 1;
+        }
+    }
+    return cfg;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Raise fd limit
+// ──────────────────────────────────────────────────────────────────────
+
+fn raiseRlimitNofile() struct { old: u64, new: u64 } {
+    var rlim: linux.rlimit = undefined;
+    _ = linux.getrlimit(.NOFILE, &rlim);
+    const old = rlim.cur;
+    rlim.cur = rlim.max;
+    _ = linux.setrlimit(.NOFILE, &rlim);
+    _ = linux.getrlimit(.NOFILE, &rlim);
+    return .{ .old = old, .new = rlim.cur };
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Output helpers
+// ──────────────────────────────────────────────────────────────────────
+
+const RST = "\x1b[0m";
+const B = "\x1b[1m";
+const RED = "\x1b[31m";
+const GRN = "\x1b[32m";
+const YEL = "\x1b[33m";
+const CYN = "\x1b[36m";
+const DIM = "\x1b[2m";
+const WHT = "\x1b[37m";
+
+// ──────────────────────────────────────────────────────────────────────
+// Kthread detection for target CPU
+// ──────────────────────────────────────────────────────────────────────
+
+fn showKthreads(w: anytype, cpu: u32) void {
+    // Scan /proc for ktimers/<cpu> and ksoftirqd/<cpu>
+    var name_bufs: [2][32]u8 = undefined;
+    const names = [_][]const u8{
+        fmt.bufPrint(&name_bufs[0], "ktimers/{d}", .{cpu}) catch return,
+        fmt.bufPrint(&name_bufs[1], "ksoftirqd/{d}", .{cpu}) catch return,
+    };
+
+    var dir = fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return;
+    defer dir.close();
+    var iter = dir.iterate();
+
+    var found_any = false;
+    while (iter.next() catch null) |entry| {
+        // Only look at numeric dirs (PIDs)
+        const pid = fmt.parseInt(u32, entry.name, 10) catch continue;
+
+        var comm_path_buf: [64]u8 = undefined;
+        const comm_path = fmt.bufPrint(&comm_path_buf, "/proc/{d}/comm", .{pid}) catch continue;
+        var comm_buf: [64]u8 = undefined;
+        const comm_len = readFileIntoBuffer(comm_path, &comm_buf) catch continue;
+        const comm = trimWs(comm_buf[0..comm_len]);
+
+        for (names) |name| {
+            if (mem.eql(u8, comm, name)) {
+                if (!found_any) {
+                    w.print("  {s}Kthreads:      {s} ", .{ B, RST }) catch return;
+                    found_any = true;
+                } else {
+                    w.print(", ", .{}) catch return;
+                }
+                w.print("{s} (pid {d})", .{ comm, pid }) catch return;
+            }
+        }
+    }
+    if (found_any) {
+        w.print("\n", .{}) catch {};
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// dmesg scan for stall/deadlock indicators
+// ──────────────────────────────────────────────────────────────────────
+
+fn scanDmesg(w: anytype) void {
+    // Use syslog(3, buf, len) syscall to read kernel ring buffer
+    var dmesg_buf: [64 * 1024]u8 = undefined;
+    const rc = linux.syscall3(.syslog, 3, @intFromPtr(&dmesg_buf), dmesg_buf.len);
+    if (isErr(rc)) return;
+    const n: usize = @intCast(rc);
+    if (n == 0) return;
+
+    const data = dmesg_buf[0..n];
+    const patterns = [_][]const u8{
+        "rcu_sched", "rcu_preempt", "RCU", "stall", "hung_task",
+        "blocked for more than", "deadlock", "softlockup", "hard LOCKUP",
+        "sched_cfs_period_timer", "cfs_bandwidth",
+    };
+
+    var found_any = false;
+    var lines = mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        for (patterns) |pat| {
+            if (mem.indexOf(u8, line, pat) != null) {
+                if (!found_any) {
+                    w.print("\n{s}{s}=== dmesg (stall/deadlock indicators) ==={s}\n", .{ B, CYN, RST }) catch return;
+                    found_any = true;
+                }
+                w.print("  {s}{s}{s}\n", .{ DIM, line, RST }) catch return;
+                break; // only print line once even if multiple patterns match
+            }
+        }
+    }
+    if (!found_any) {
+        w.print("\n  {s}dmesg: no stall/deadlock indicators found{s}\n", .{ DIM, RST }) catch {};
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Main
+// ──────────────────────────────────────────────────────────────────────
+
+pub fn main() !void {
+    const cfg = parseArgs();
+
+    const file = fs.File{ .handle = posix.STDOUT_FILENO };
+    var buf: [16384]u8 = undefined;
+    var writer = file.writer(&buf);
+    const w = &writer.interface;
+
+    try w.print("\n{s}{s}  CFS Bandwidth Replenish Timer — Checker & Reproducer{s}\n", .{ B, CYN, RST });
+    try w.print("{s}  Detects HRTIMER_MODE_ABS_PINNED_HARD patch + epoll/rwlock deadlock test{s}\n", .{ DIM, RST });
+
+    // ── Kernel ──
+    const kernel = detectKernel();
+    try w.print("\n{s}{s}=== Kernel ==={s}\n", .{ B, CYN, RST });
+
+    var ver_line = kernel.version[0..kernel.version_len];
+    if (mem.indexOf(u8, ver_line, "\n")) |nl| ver_line = ver_line[0..nl];
+    try w.print("  {s}Version:       {s} {s}\n", .{ B, RST, ver_line });
+    try w.print("  {s}PREEMPT_RT:    {s} {s}\n", .{ B, RST, if (kernel.is_rt) GRN ++ "YES" ++ RST else YEL ++ "NO" ++ RST });
+    try w.print("  {s}Preempt:       {s} {s}\n", .{ B, RST, kernel.preempt_model[0..kernel.preempt_model_len] });
+    try w.print("  {s}CFS_BANDWIDTH: {s} {s}\n", .{ B, RST, if (kernel.cfs_bandwidth_enabled) GRN ++ "yes" ++ RST else RED ++ "no" ++ RST });
+    try w.print("  {s}HiRes Timers:  {s} {s}\n", .{ B, RST, if (kernel.high_res_timers) GRN ++ "yes" ++ RST else RED ++ "no" ++ RST });
+    if (kernel.hz > 0) try w.print("  {s}CONFIG_HZ:     {s} {d}\n", .{ B, RST, kernel.hz });
+
+    if (!kernel.is_rt) {
+        try w.print("\n  {s}NOTE: Not an RT kernel. The deadlock only manifests on PREEMPT_RT.{s}\n", .{ YEL, RST });
+    }
+
+    // ── Cgroup ──
+    const cgroup = detectCgroup();
+    try w.print("\n{s}{s}=== Cgroup ==={s}\n", .{ B, CYN, RST });
+    const cg_ver_str = switch (cgroup.version) {
+        .v1 => "v1",
+        .v2 => "v2 (unified)",
+        .unknown => "unknown",
+    };
+    try w.print("  {s}Version:       {s} {s}\n", .{ B, RST, cg_ver_str });
+    if (cgroup.cpu_cgroup_path_len > 0)
+        try w.print("  {s}Path:          {s} {s}\n", .{ B, RST, cgroup.cpu_cgroup_path[0..cgroup.cpu_cgroup_path_len] });
+
+    // ── Timer (pre-test) ──
+    var timer = detectTimerMode();
+    try w.print("\n{s}{s}=== Timer (pre-test) ==={s}\n", .{ B, CYN, RST });
+    if (timer.found) {
+        try w.print("  {s}CFS period_timer:{s} {d} active, mode: {s}\n", .{
+            B, RST, timer.count,
+            switch (timer.mode) {
+                .hard => GRN ++ "HARD" ++ RST,
+                .soft => YEL ++ "SOFT" ++ RST,
+                .unknown => DIM ++ "unknown" ++ RST,
+            },
+        });
+    } else {
+        try w.print("  {s}(none active — will trigger via reproducer){s}\n", .{ DIM, RST });
+    }
+
+    // ── Config ──
+    const pct = cfg.quota * 100 / cfg.period;
+    try w.print("\n{s}{s}=== Reproducer Config ==={s}\n", .{ B, CYN, RST });
+    try w.print("  {s}Pin CPU:       {s} {d}\n", .{ B, RST, cfg.cpu });
+    try w.print("  {s}Quota:         {s} {d} us / {d} us ({d}% CPU)\n", .{ B, RST, cfg.quota, cfg.period, pct });
+    // Compute worker breakdown (same logic as runRound)
+    const preview_fork_w: u32 = @min(8, cfg.workers / 4 + 1);
+    const preview_nl_w: u32 = @min(4, cfg.workers / 8 + 1);
+    const preview_ep_w: u32 = if (cfg.workers > preview_fork_w + preview_nl_w) cfg.workers - preview_fork_w - preview_nl_w else 1;
+    try w.print("  {s}Workers:       {s} {d} total ({d} epoll + {d} netlink + {d} fork)\n", .{
+        B, RST, preview_ep_w + preview_nl_w + preview_fork_w, preview_ep_w, preview_nl_w, preview_fork_w,
+    });
+    try w.print("  {s}Fds/worker:    {s} {d}\n", .{ B, RST, cfg.fds });
+    try w.print("  {s}Run/round:     {s} {d}s\n", .{ B, RST, cfg.run_secs });
+    try w.print("  {s}Rounds:        {s} {d}\n", .{ B, RST, cfg.rounds });
+
+    // Show ktimers/ksoftirqd for target CPU
+    showKthreads(w, cfg.cpu);
+
+    // Raise fd limit
+    const rl = raiseRlimitNofile();
+    const fd_need = @as(u64, cfg.workers) * @as(u64, cfg.fds) * 2 + @as(u64, cfg.workers) + 500;
+    try w.print("  {s}Fd limit:      {s} {d} -> {d} (need ~{d})\n", .{ B, RST, rl.old, rl.new, fd_need });
+    if (rl.new < fd_need) {
+        try w.print("  {s}WARNING: fd limit too low, raise with: ulimit -n {d}{s}\n", .{ RED, fd_need + 1000, RST });
+    }
+
+    try w.flush();
+
+    // ── Pre-flight checks ──
+    if (!kernel.cfs_bandwidth_enabled) {
+        if (!kernel.config_found) {
+            try w.print("\n{s}WARNING: Could not read kernel config file — CONFIG_CFS_BANDWIDTH status unknown. Continuing anyway.{s}\n", .{ YEL, RST });
+        } else {
+            try w.print("\n{s}ERROR: CONFIG_CFS_BANDWIDTH not enabled. Cannot test.{s}\n", .{ RED, RST });
+            try w.flush();
+            return;
+        }
+    }
+    if (cgroup.version == .unknown) {
+        try w.print("\n{s}ERROR: Cannot detect cgroup version.{s}\n", .{ RED, RST });
+        try w.flush();
+        return;
+    }
+    // ── Shared memory ──
+    const shared = mmapShared() orelse {
+        try w.print("\n{s}ERROR: mmap for shared state failed.{s}\n", .{ RED, RST });
+        try w.flush();
+        return;
+    };
+    defer munmapShared(shared);
+
+    const base_path = cgroup.cpu_cgroup_path[0..cgroup.cpu_cgroup_path_len];
+    const time_unit = if (cgroup.version == .v2) "us" else "ns";
+
+    // Install SIGINT handler for clean cgroup cleanup
+    @memcpy(g_cgroup_base[0..base_path.len], base_path);
+    g_cgroup_base_len = base_path.len;
+    installSignalHandler();
+
+    // ── Run rounds ──
+    try w.print("\n{s}{s}=== Reproducer: {d} Rounds (fork + namespace + epoll + netlink) ==={s}\n", .{ B, CYN, cfg.rounds, RST });
+    try w.print("  Deadlock chain: task(throttled)+ep->lock -> writer waits -> ktimers waits -> stuck\n\n", .{});
+
+    // Table header
+    try w.print("  {s}{s} Round | Workers |       Ops |   Ops/s | Throttled | Thr.Time({s}) | Result{s}\n", .{ B, WHT, time_unit, RST });
+    try w.print("  {s}-------+---------+-----------+---------+-----------+--------------+--------{s}\n", .{ B, RST });
+    try w.flush();
+
+    var pass_count: u32 = 0;
+    var fail_count: u32 = 0;
+    var total_ops: u64 = 0;
+    var live_timer_mode: TimerMode = .unknown;
+    var min_ops_s: u64 = std.math.maxInt(u64);
+    var max_ops_s: u64 = 0;
+    var sum_ops_s: u64 = 0;
+    var total_throttled: u64 = 0;
+    var total_throttled_time: u64 = 0;
+
+    for (0..cfg.rounds) |round| {
+        // Check for SIGINT
+        if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) {
+            try w.print("\n  {s}Interrupted by signal — cleaning up...{s}\n", .{ YEL, RST });
+            try w.flush();
+            break;
+        }
+
+        // Setup cgroup for this round
+        if (!cfg.skip_cgroup) {
+            setupTestCgroup(base_path, cgroup.version, cfg.quota, cfg.period) catch |err| {
+                try w.print("  {s}Setup failed: {s}{s}\n", .{ RED, @errorName(err), RST });
+                try w.print("  {s}(Requires root privileges){s}\n", .{ DIM, RST });
+                try w.flush();
+                return;
+            };
+            @atomicStore(u32, &g_cgroup_active, 1, .release);
+        }
+
+        const result = runRound(cfg, base_path, cgroup.version, shared);
+
+        total_ops += result.total_ops;
+        total_throttled += result.nr_throttled;
+        total_throttled_time += result.throttled_time;
+        const ops_s: u64 = if (result.wall_time_ns > 0)
+            result.total_ops * 1_000_000_000 / result.wall_time_ns
+        else
+            0;
+        if (ops_s < min_ops_s) min_ops_s = ops_s;
+        if (ops_s > max_ops_s) max_ops_s = ops_s;
+        sum_ops_s += ops_s;
+
+        const res_str = if (result.deadlocked)
+            RED ++ B ++ "STALL!" ++ RST
+        else
+            GRN ++ "PASS" ++ RST;
+
+        if (result.deadlocked) fail_count += 1 else pass_count += 1;
+
+        // Capture timer mode from any round that observed it
+        if (result.timer_mode != .unknown) live_timer_mode = result.timer_mode;
+
+        try w.print("  {s}  {d:>4} {s}|{s} {d:>7} {s}|{s} {d:>9} {s}|{s} {d:>7} {s}|{s} {d:>9} {s}|{s} {d:>12} {s}| {s}\n", .{
+            B,
+            round + 1,
+            RST,
+            DIM,
+            result.num_workers,
+            RST,
+            DIM,
+            result.total_ops,
+            RST,
+            DIM,
+            ops_s,
+            RST,
+            DIM,
+            result.nr_throttled,
+            RST,
+            DIM,
+            result.throttled_time,
+            RST,
+            res_str,
+        });
+
+        // Print live ops/s on same line for stall rounds
+        if (result.deadlocked) {
+            try w.print("  {s}  *** STALL: no progress for 6+ seconds (ops frozen at {d}) ***{s}\n", .{
+                RED, result.total_ops, RST,
+            });
+        }
+
+        try w.flush();
+
+        // Cleanup cgroup between rounds
+        if (!cfg.skip_cgroup) {
+            cleanupTestCgroup(base_path);
+            @atomicStore(u32, &g_cgroup_active, 0, .release);
+        }
+
+        // Brief pause between rounds
+        if (round + 1 < cfg.rounds) {
+            var pause_ts = linux.timespec{ .sec = 0, .nsec = 100_000_000 };
+            _ = linux.nanosleep(&pause_ts, null);
+        }
+    }
+
+    // Final cgroup cleanup if interrupted mid-round
+    if (@atomicLoad(u32, &g_cgroup_active, .acquire) != 0 and !cfg.skip_cgroup) {
+        cleanupTestCgroup(base_path);
+        @atomicStore(u32, &g_cgroup_active, 0, .release);
+    }
+
+    try w.print("  {s}-------+---------+-----------+---------+-----------+--------------+--------{s}\n", .{ B, RST });
+
+    // ── Timer (post-test) ──
+    // Prefer live-captured timer mode (sampled while cgroup was active)
+    if (live_timer_mode != .unknown) {
+        timer.found = true;
+        timer.mode = live_timer_mode;
+    } else {
+        // Fallback: try reading now (might work if other cgroups are active)
+        const timer_after = detectTimerMode();
+        if (timer_after.found) timer = timer_after;
+    }
+
+    try w.print("\n{s}{s}=== Timer (post-test) ==={s}\n", .{ B, CYN, RST });
+    if (timer.found) {
+        const source = if (live_timer_mode != .unknown) " (captured live during benchmark)" else " (from /proc/timer_list)";
+        try w.print("  {s}CFS period_timer:{s} mode = {s} {s}{s}{s}\n", .{
+            B, RST,
+            switch (timer.mode) {
+                .hard => GRN ++ "HARD (hardirq)" ++ RST,
+                .soft => YEL ++ "SOFT (softirq)" ++ RST,
+                .unknown => DIM ++ "unknown" ++ RST,
+            },
+            DIM,
+            source,
+            RST,
+        });
+        if (timer.raw_entries_len > 0) {
+            var entries = mem.splitScalar(u8, timer.raw_entries[0..timer.raw_entries_len], '\n');
+            while (entries.next()) |entry| {
+                if (entry.len > 0) try w.print("    {s}{s}{s}\n", .{ DIM, entry, RST });
+            }
+        }
+    } else {
+        try w.print("  {s}(no timer entries found — /proc/timer_list may require root){s}\n", .{ DIM, RST });
+    }
+
+    // ── dmesg scan ──
+    scanDmesg(w);
+    try w.flush();
+
+    // ── Patch Status ──
+    const status = determinePatchStatus(&kernel, &timer);
+    try w.print("\n{s}{s}=== Patch: HRTIMER_MODE_ABS_PINNED_HARD ==={s}\n", .{ B, CYN, RST });
+
+    switch (status) {
+        .applied => {
+            try w.print("  {s}{s}APPLIED{s} — period_timer runs in hardirq context\n", .{ B, GRN, RST });
+            if (kernel.is_rt) try w.print("  Deadlock scenario is mitigated on this PREEMPT_RT kernel.\n", .{});
+        },
+        .not_applied => {
+            try w.print("  {s}{s}NOT APPLIED{s} — period_timer runs in softirq context\n", .{ B, RED, RST });
+            if (kernel.is_rt) {
+                try w.print("  {s}WARNING:{s} PREEMPT_RT + softirq timer = vulnerable to circular deadlock\n", .{ RED, RST });
+                try w.print("  via ep->lock / nl_table_lock when CFS-throttled tasks hold rwlocks.\n", .{});
+            } else {
+                try w.print("  On non-RT, softirq timers still fire in hardirq context (no functional impact).\n", .{});
+            }
+        },
+        .not_applicable => {
+            try w.print("  {s}N/A{s} — CONFIG_CFS_BANDWIDTH not enabled\n", .{ YEL, RST });
+        },
+        .indeterminate => {
+            try w.print("  {s}INDETERMINATE{s} — could not observe sched_cfs_period_timer\n", .{ YEL, RST });
+            try w.print("  Run as root or ensure bandwidth-limited cgroups exist.\n", .{});
+        },
+    }
+
+    // ── Summary ──
+    try w.print("\n{s}{s}=== Summary ==={s}\n", .{ B, CYN, RST });
+    try w.print("  Kernel:      {s}\n", .{ver_line});
+    try w.print("  RT:          {s}\n", .{if (kernel.is_rt) "yes" else "no"});
+    try w.print("  Cgroup:      {s}\n", .{cg_ver_str});
+    try w.print("  Timer:       {s}\n", .{switch (timer.mode) {
+        .hard => "HARD",
+        .soft => "SOFT",
+        .unknown => "unknown",
+    }});
+    try w.print("  Patch:       {s}\n", .{switch (status) {
+        .applied => GRN ++ "Applied" ++ RST,
+        .not_applied => RED ++ "Not Applied" ++ RST,
+        .not_applicable => YEL ++ "N/A" ++ RST,
+        .indeterminate => YEL ++ "Indeterminate" ++ RST,
+    }});
+    try w.print("  Rounds:      {d}/{d} passed\n", .{ pass_count, cfg.rounds });
+    try w.print("  Total ops:   {d}\n", .{total_ops});
+
+    const completed_rounds = pass_count + fail_count;
+    if (completed_rounds > 0) {
+        const avg_ops_s = sum_ops_s / @as(u64, completed_rounds);
+        if (min_ops_s == std.math.maxInt(u64)) min_ops_s = 0;
+        try w.print("  Ops/s:       min={d}  avg={d}  max={d}\n", .{ min_ops_s, avg_ops_s, max_ops_s });
+        try w.print("  Throttled:   {d} periods, {d} {s} total\n", .{ total_throttled, total_throttled_time, time_unit });
+    }
+
+    if (fail_count > 0) {
+        try w.print("\n  {s}{s}STALL DETECTED{s} — {d}/{d} rounds saw deadlock/stall\n", .{ B, RED, RST, fail_count, cfg.rounds });
+        try w.print("  The CFS period_timer needs HRTIMER_MODE_ABS_PINNED_HARD.\n", .{});
+        try w.print("\n  Diagnostics:\n", .{});
+        try w.print("    dmesg | grep -iE 'rcu|stall|hung|blocked|deadlock'\n", .{});
+        try w.print("    grep -A2 sched_cfs_period_timer /proc/timer_list | head -20\n", .{});
+    } else {
+        try w.print("\n  {s}All rounds completed without stalls.{s}\n", .{ GRN, RST });
+    }
+
+    try w.print("\n", .{});
+    try w.flush();
+
+    // ── JSON output ──
+    if (cfg.json) {
+        const json_file = fs.File{ .handle = posix.STDOUT_FILENO };
+        var json_buf: [8192]u8 = undefined;
+        var json_writer = json_file.writer(&json_buf);
+        const jw = &json_writer.interface;
+
+        const completed_r = pass_count + fail_count;
+        const avg = if (completed_r > 0) sum_ops_s / @as(u64, completed_r) else 0;
+        const min_v = if (min_ops_s == std.math.maxInt(u64)) @as(u64, 0) else min_ops_s;
+
+        jw.print("{{\"kernel\":\"{s}\",\"rt\":{s},\"cgroup\":\"{s}\",\"timer\":\"{s}\",\"patch\":\"{s}\",\"rounds\":{d},\"passed\":{d},\"failed\":{d},\"total_ops\":{d},\"ops_per_sec\":{{\"min\":{d},\"avg\":{d},\"max\":{d}}},\"throttled_periods\":{d},\"throttled_time\":{d}}}\n", .{
+            ver_line,
+            if (kernel.is_rt) "true" else "false",
+            cg_ver_str,
+            switch (timer.mode) {
+                .hard => "HARD",
+                .soft => "SOFT",
+                .unknown => "unknown",
+            },
+            switch (status) {
+                .applied => "applied",
+                .not_applied => "not_applied",
+                .not_applicable => "not_applicable",
+                .indeterminate => "indeterminate",
+            },
+            cfg.rounds,
+            pass_count,
+            fail_count,
+            total_ops,
+            min_v,
+            avg,
+            max_ops_s,
+            total_throttled,
+            total_throttled_time,
+        }) catch {};
+        jw.flush() catch {};
+    }
+
+    if (fail_count > 0) linux.exit(1);
+}

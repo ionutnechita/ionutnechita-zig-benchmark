@@ -1108,7 +1108,7 @@ fn parseArgs(args: std.process.Args) Config {
             w.print("  --run N          Seconds per round (default: 30)\n", .{}) catch {};
             w.print("  --timeout N      Timeout per round in seconds (default: 120)\n", .{}) catch {};
             w.print("  --skip-cgroup    Skip cgroup setup (baseline mode)\n", .{}) catch {};
-            w.print("  --json           Output results as JSON (for CI/CD)\n", .{}) catch {};
+            w.print("  --json           Print a JSON summary on stdout, the report on stderr\n", .{}) catch {};
             w.print("  --help           Show this help\n", .{}) catch {};
             w.flush() catch {};
             linux.exit(0);
@@ -1179,6 +1179,30 @@ const YEL = "\x1b[33m";
 const CYN = "\x1b[36m";
 const DIM = "\x1b[2m";
 const WHT = "\x1b[37m";
+
+/// Write `text` as a JSON string literal, quotes included.
+fn writeJsonString(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0...8, 11, 12, 14...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
+            else => try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+test "writeJsonString escapes quotes, backslashes and control bytes" {
+    var out: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&out);
+    try writeJsonString(&w, "a \"b\" c\\d\n\x01e");
+    try std.testing.expectEqualStrings("\"a \\\"b\\\" c\\\\d\\n\\u0001e\"", w.buffered());
+}
 
 // ──────────────────────────────────────────────────────────────────────
 // Kthread detection for target CPU
@@ -1270,8 +1294,11 @@ pub fn main(init: std.process.Init) !void {
     g_io = init.io;
     const cfg = parseArgs(init.minimal.args);
 
+    // With --json, stdout carries only the JSON document; the report for
+    // humans moves to stderr.
     var buf: [16384]u8 = undefined;
-    var writer = Io.File.stdout().writer(g_io, &buf);
+    const report_file = if (cfg.json) Io.File.stderr() else Io.File.stdout();
+    var writer = report_file.writer(g_io, &buf);
     const w = &writer.interface;
 
     try w.print("\n{s}{s}  CFS Bandwidth Replenish Timer — Checker & Reproducer{s}\n", .{ B, CYN, RST });
@@ -1647,8 +1674,9 @@ pub fn main(init: std.process.Init) !void {
         const avg = if (completed_r > 0) sum_ops_s / @as(u64, completed_r) else 0;
         const min_v = if (min_ops_s == std.math.maxInt(u64)) @as(u64, 0) else min_ops_s;
 
-        jw.print("{{\"kernel\":\"{s}\",\"rt\":{s},\"cgroup\":\"{s}\",\"timer\":\"{s}\",\"patch\":\"{s}\",\"rounds\":{d},\"passed\":{d},\"failed\":{d},\"total_ops\":{d},\"ops_per_sec\":{{\"min\":{d},\"avg\":{d},\"max\":{d}}},\"throttled_periods\":{d},\"throttled_time\":{d}}}\n", .{
-            ver_line,
+        jw.writeAll("{\"kernel\":") catch {};
+        writeJsonString(jw, ver_line) catch {};
+        jw.print(",\"rt\":{s},\"cgroup\":\"{s}\",\"timer\":\"{s}\",\"patch\":\"{s}\",\"rounds\":{d},\"passed\":{d},\"failed\":{d},\"errors\":{d},\"interrupted\":{s},\"total_ops\":{d},\"ops_per_sec\":{{\"min\":{d},\"avg\":{d},\"max\":{d}}},\"throttled_periods\":{d},\"throttled_time\":{d},\"throttled_time_unit\":\"{s}\"}}\n", .{
             if (kernel.is_rt) "true" else "false",
             cg_ver_str,
             switch (timer.mode) {
@@ -1666,12 +1694,15 @@ pub fn main(init: std.process.Init) !void {
             cfg.rounds,
             pass_count,
             fail_count,
+            error_count,
+            if (interrupted) "true" else "false",
             total_ops,
             min_v,
             avg,
             max_ops_s,
             total_throttled,
             total_throttled_time,
+            time_unit,
         }) catch {};
         jw.flush() catch {};
     }

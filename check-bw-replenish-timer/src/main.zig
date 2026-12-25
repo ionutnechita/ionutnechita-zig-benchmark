@@ -635,9 +635,9 @@ fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u
     const role = @as(u32, @intCast(@as(u64, @bitCast(@as(i64, pid))) % 3));
 
     // Create per-worker pipe pairs
-    const max_fds = @min(num_fds, 1000);
-    var pipe_r: [1000]i32 = undefined;
-    var pipe_w: [1000]i32 = undefined;
+    const max_fds = @min(num_fds, MAX_FDS_PER_WORKER);
+    var pipe_r: [MAX_FDS_PER_WORKER]i32 = undefined;
+    var pipe_w: [MAX_FDS_PER_WORKER]i32 = undefined;
     var actual: u32 = 0;
 
     // Non-blocking: the drain loops below read pipes that may be empty and
@@ -880,7 +880,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     result.num_netlink = netlink_workers;
     result.num_fork = fork_workers;
 
-    var child_pids: [128]i32 = undefined;
+    var child_pids: [MAX_WORKERS]i32 = undefined;
     var num_children: u32 = 0;
 
     const plan = [_]struct { kind: WorkerKind, count: u32 }{
@@ -1070,6 +1070,23 @@ test "determinePatchStatus" {
 // CLI arg parsing
 // ──────────────────────────────────────────────────────────────────────
 
+/// Upper bounds of the fixed-size tables the workers are tracked in.
+const MAX_WORKERS = 128;
+const MAX_FDS_PER_WORKER = 1000;
+
+/// Exit status for anything that kept the test from running.
+const EXIT_SETUP_ERROR = 2;
+
+fn usageError(comptime format: []const u8, args: anytype) noreturn {
+    var buf: [512]u8 = undefined;
+    var writer = Io.File.stderr().writer(g_io, &buf);
+    const w = &writer.interface;
+    w.print("check-bw-replenish-timer: " ++ format ++ "\n", args) catch {};
+    w.print("Try '--help' for the list of options.\n", .{}) catch {};
+    w.flush() catch {};
+    linux.exit(EXIT_SETUP_ERROR);
+}
+
 fn parseArgs(args: std.process.Args) Config {
     var cfg = Config{};
     const argv = args.vector;
@@ -1085,8 +1102,8 @@ fn parseArgs(args: std.process.Args) Config {
             w.print("  --cpu N          CPU to pin workers to (default: 0)\n", .{}) catch {};
             w.print("  --quota N        CFS bandwidth quota in us (default: 2000)\n", .{}) catch {};
             w.print("  --period N       CFS bandwidth period in us (default: 10000)\n", .{}) catch {};
-            w.print("  --workers N      Number of worker processes (default: 16)\n", .{}) catch {};
-            w.print("  --fds N          Pipe fds per epoll worker (default: 1000)\n", .{}) catch {};
+            w.print("  --workers N      Number of worker processes, 1-128 (default: 16)\n", .{}) catch {};
+            w.print("  --fds N          Pipe pairs per epoll worker, 1-1000 (default: 1000)\n", .{}) catch {};
             w.print("  --rounds N       Number of test rounds (default: 10)\n", .{}) catch {};
             w.print("  --run N          Seconds per round (default: 30)\n", .{}) catch {};
             w.print("  --timeout N      Timeout per round in seconds (default: 120)\n", .{}) catch {};
@@ -1099,29 +1116,40 @@ fn parseArgs(args: std.process.Args) Config {
             cfg.skip_cgroup = true;
         } else if (mem.eql(u8, arg, "--json")) {
             cfg.json = true;
-        } else if (i + 1 < argv.len) {
+        } else {
+            const target: *u32 = if (mem.eql(u8, arg, "--cpu"))
+                &cfg.cpu
+            else if (mem.eql(u8, arg, "--quota"))
+                &cfg.quota
+            else if (mem.eql(u8, arg, "--period"))
+                &cfg.period
+            else if (mem.eql(u8, arg, "--workers"))
+                &cfg.workers
+            else if (mem.eql(u8, arg, "--fds"))
+                &cfg.fds
+            else if (mem.eql(u8, arg, "--rounds"))
+                &cfg.rounds
+            else if (mem.eql(u8, arg, "--run"))
+                &cfg.run_secs
+            else if (mem.eql(u8, arg, "--timeout"))
+                &cfg.timeout_secs
+            else
+                usageError("unknown option '{s}'", .{arg});
+
+            if (i + 1 >= argv.len) usageError("option '{s}' needs a value", .{arg});
             const val = mem.span(argv[i + 1]);
-            const num = fmt.parseInt(u32, val, 10) catch continue;
-            if (mem.eql(u8, arg, "--cpu")) {
-                cfg.cpu = num;
-            } else if (mem.eql(u8, arg, "--quota")) {
-                cfg.quota = num;
-            } else if (mem.eql(u8, arg, "--period")) {
-                cfg.period = num;
-            } else if (mem.eql(u8, arg, "--workers")) {
-                cfg.workers = num;
-            } else if (mem.eql(u8, arg, "--fds")) {
-                cfg.fds = num;
-            } else if (mem.eql(u8, arg, "--rounds")) {
-                cfg.rounds = num;
-            } else if (mem.eql(u8, arg, "--run")) {
-                cfg.run_secs = num;
-            } else if (mem.eql(u8, arg, "--timeout")) {
-                cfg.timeout_secs = num;
-            } else continue;
+            target.* = fmt.parseInt(u32, val, 10) catch
+                usageError("invalid value '{s}' for '{s}' (expected a non-negative integer)", .{ val, arg });
             i += 1;
         }
     }
+
+    if (cfg.period == 0) usageError("--period must be greater than 0", .{});
+    if (cfg.quota == 0) usageError("--quota must be greater than 0", .{});
+    if (cfg.workers == 0 or cfg.workers > MAX_WORKERS)
+        usageError("--workers must be between 1 and {d}", .{MAX_WORKERS});
+    if (cfg.fds == 0 or cfg.fds > MAX_FDS_PER_WORKER)
+        usageError("--fds must be between 1 and {d}", .{MAX_FDS_PER_WORKER});
     return cfg;
 }
 
@@ -1295,7 +1323,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // ── Config ──
-    const pct = cfg.quota * 100 / cfg.period;
+    const pct = @as(u64, cfg.quota) * 100 / cfg.period;
     try w.print("\n{s}{s}=== Reproducer Config ==={s}\n", .{ B, CYN, RST });
     try w.print("  {s}Pin CPU:       {s} {d}\n", .{ B, RST, cfg.cpu });
     try w.print("  {s}Quota:         {s} {d} us / {d} us ({d}% CPU)\n", .{ B, RST, cfg.quota, cfg.period, pct });
@@ -1309,6 +1337,13 @@ pub fn main(init: std.process.Init) !void {
     try w.print("  {s}Fds/worker:    {s} {d}\n", .{ B, RST, cfg.fds });
     try w.print("  {s}Run/round:     {s} {d}s\n", .{ B, RST, cfg.run_secs });
     try w.print("  {s}Rounds:        {s} {d}\n", .{ B, RST, cfg.rounds });
+
+    var cpu_dir_buf: [64]u8 = undefined;
+    const cpu_dir = try fmt.bufPrint(&cpu_dir_buf, "/sys/devices/system/cpu/cpu{d}", .{cfg.cpu});
+    Io.Dir.accessAbsolute(g_io, cpu_dir, .{}) catch {
+        try w.flush();
+        usageError("CPU {d} does not exist on this machine", .{cfg.cpu});
+    };
 
     // Show ktimers/ksoftirqd for target CPU
     showKthreads(w, cfg.cpu);

@@ -45,7 +45,7 @@ Requires Zig 0.17.1 or newer in the 0.17 series, on Linux.
 cd check-bw-replenish-timer
 zig build            # zig-out/bin/check-bw-replenish-timer       (Debug)
                      # zig-out/bin/check-bw-replenish-timer-fast  (ReleaseFast)
-zig build test       # unit tests (timer_list parser, patch status, JSON escaping)
+zig build test       # unit tests (timer_list parser, patch status, round results, cgroup setup errors, JSON escaping)
 zig build run -- --help
 ```
 
@@ -103,6 +103,14 @@ that CPU. Do not run it on a machine that is doing something important.
 
 Without root the check reports `INDETERMINATE`, and unless `--skip-cgroup` is
 given the run ends with `Setup failed: AccessDenied` and exit status 2.
+
+The line after `Setup failed:` says what went wrong. Only a permission error
+(`AccessDenied`, `PermissionDenied`) is reported as missing root privileges.
+`InvalidArgument` means the kernel rejected the `--quota`/`--period` values: it
+takes a quota of at least 1000 us and a period of 1000 to 1000000 us.
+`FileNotFound` means the cgroup has no CPU bandwidth files (the `cpu`
+controller is not enabled there), and `ReadOnlyFileSystem` that the cgroup
+filesystem is mounted read-only, as in many containers.
 
 The kernel configuration is read from `/boot/config-$(uname -r)` or
 `/lib/modules/$(uname -r)/config`. If neither exists the tool warns and
@@ -192,7 +200,7 @@ round runs.
 |---|---|
 | 0 | All rounds ran and none stalled. This says nothing about the patch status; read that from the report or the `patch` JSON field. |
 | 1 | At least one round stalled. |
-| 2 | The test could not run: invalid arguments, no such CPU, cgroup setup failed (usually: not root), `CONFIG_CFS_BANDWIDTH` not set, or a round that could not start any worker. |
+| 2 | The test could not run: invalid arguments, no such CPU, cgroup setup failed (not root, or `--quota`/`--period` values the kernel rejects), `CONFIG_CFS_BANDWIDTH` not set, or a round that could not start any worker. |
 | 130 | Interrupted by `SIGINT` or `SIGTERM` with no stall seen up to then. |
 
 ### JSON output

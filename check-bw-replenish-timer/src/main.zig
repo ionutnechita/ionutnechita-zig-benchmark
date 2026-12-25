@@ -207,10 +207,60 @@ fn trimWs(s: []const u8) []const u8 {
     return mem.trim(u8, s, &[_]u8{ ' ', '\n', '\r', '\t' });
 }
 
+/// The error for a failed write(2) to a cgroup or sysfs file.
+fn sysfsWriteError(e: linux.E) anyerror {
+    return switch (e) {
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .INVAL, .RANGE => error.InvalidArgument,
+        .BUSY => error.DeviceBusy,
+        .NOSPC => error.NoSpaceLeft,
+        .NOENT, .NODEV, .SRCH => error.FileNotFound,
+        .ROFS => error.ReadOnlyFileSystem,
+        .OPNOTSUPP => error.OperationNotSupported,
+        else => error.Unexpected,
+    };
+}
+
+test "sysfsWriteError tells permission problems from rejected values" {
+    const testing = std.testing;
+
+    try testing.expectEqual(error.AccessDenied, sysfsWriteError(.ACCES));
+    try testing.expectEqual(error.PermissionDenied, sysfsWriteError(.PERM));
+    try testing.expectEqual(error.InvalidArgument, sysfsWriteError(.INVAL));
+    try testing.expectEqual(error.InvalidArgument, sysfsWriteError(.RANGE));
+    try testing.expectEqual(error.DeviceBusy, sysfsWriteError(.BUSY));
+    try testing.expectEqual(error.ReadOnlyFileSystem, sysfsWriteError(.ROFS));
+    try testing.expectEqual(error.Unexpected, sysfsWriteError(.IO));
+}
+
+/// Write a value to a cgroup, sysfs or procfs file. The write goes straight
+/// to the system call: these files answer a value they do not accept with
+/// EINVAL, which the std writers treat as a bug in the caller.
 fn writeSysfs(path: []const u8, data: []const u8) !void {
     const file = try Io.Dir.openFileAbsolute(g_io, path, .{ .mode = .write_only });
     defer file.close(g_io);
-    try file.writeStreamingAll(g_io, data);
+
+    while (true) {
+        const rc = linux.write(file.handle, data.ptr, data.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                // These files take a value in one write or not at all.
+                if (rc != data.len) return error.Unexpected;
+                return;
+            },
+            .INTR => continue,
+            else => |e| return sysfsWriteError(e),
+        }
+    }
+}
+
+test "writeSysfs reports a value the kernel rejects as InvalidArgument" {
+    g_io = std.testing.io;
+    // Like cpu.max, this file answers a value out of range with EINVAL.
+    // The valid range is -1000..1000, so nothing is changed.
+    try std.testing.expectError(error.InvalidArgument, writeSysfs("/proc/self/oom_score_adj", "99999"));
+    try std.testing.expectError(error.FileNotFound, writeSysfs("/proc/self/no-such-file", "1"));
 }
 
 fn buildPath(buf: []u8, parts: []const []const u8) ![]const u8 {
@@ -594,6 +644,34 @@ fn setupTestCgroup(base: []const u8, ver: CgroupVersion, quota: u32, period: u32
         var pv_buf: [32]u8 = undefined;
         try writeSysfs(p_path, fmt.bufPrint(&pv_buf, "{d}", .{period}) catch return error.NoSpaceLeft);
     }
+}
+
+/// What to tell the user when the test cgroup could not be set up.
+fn setupFailureHint(err: anyerror) []const u8 {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied => "Requires root privileges",
+        error.InvalidArgument => "The kernel rejected the --quota/--period values; it takes a quota of at least 1000 us and a period of 1000 to 1000000 us",
+        error.FileNotFound => "No CPU bandwidth files in the cgroup: is the cpu controller enabled there?",
+        error.ReadOnlyFileSystem => "The cgroup filesystem is mounted read-only",
+        else => "Unexpected error while creating the test cgroup or setting its CPU limit",
+    };
+}
+
+test "setupFailureHint blames privileges only for permission errors" {
+    const testing = std.testing;
+    const root_hint = "Requires root privileges";
+
+    try testing.expectEqualStrings(root_hint, setupFailureHint(error.AccessDenied));
+    try testing.expectEqualStrings(root_hint, setupFailureHint(error.PermissionDenied));
+
+    const others = [_]anyerror{
+        error.InvalidArgument, error.FileNotFound, error.ReadOnlyFileSystem,
+        error.DeviceBusy,      error.Unexpected,   error.NoSpaceLeft,
+    };
+    for (others) |err| {
+        try testing.expect(mem.indexOf(u8, setupFailureHint(err), "root") == null);
+    }
+    try testing.expect(mem.indexOf(u8, setupFailureHint(error.InvalidArgument), "--quota/--period") != null);
 }
 
 fn addPidToCgroup(base: []const u8, pid: i32) !void {
@@ -1490,7 +1568,7 @@ pub fn main(init: std.process.Init) !void {
         if (!cfg.skip_cgroup) {
             setupTestCgroup(base_path, cgroup.version, cfg.quota, cfg.period) catch |err| {
                 try w.print("  {s}Setup failed: {s}{s}\n", .{ RED, @errorName(err), RST });
-                try w.print("  {s}(Requires root privileges){s}\n", .{ DIM, RST });
+                try w.print("  {s}({s}){s}\n", .{ DIM, setupFailureHint(err), RST });
                 try w.flush();
                 linux.exit(EXIT_SETUP_ERROR);
             };

@@ -1365,19 +1365,19 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try w.print("\n{s}ERROR: CONFIG_CFS_BANDWIDTH not enabled. Cannot test.{s}\n", .{ RED, RST });
             try w.flush();
-            return;
+            linux.exit(EXIT_SETUP_ERROR);
         }
     }
     if (cgroup.version == .unknown) {
         try w.print("\n{s}ERROR: Cannot detect cgroup version.{s}\n", .{ RED, RST });
         try w.flush();
-        return;
+        linux.exit(EXIT_SETUP_ERROR);
     }
     // ── Shared memory ──
     const shared = mmapShared() orelse {
         try w.print("\n{s}ERROR: mmap for shared state failed.{s}\n", .{ RED, RST });
         try w.flush();
-        return;
+        linux.exit(EXIT_SETUP_ERROR);
     };
     defer munmapShared(shared);
 
@@ -1416,7 +1416,7 @@ pub fn main(init: std.process.Init) !void {
                 try w.print("  {s}Setup failed: {s}{s}\n", .{ RED, @errorName(err), RST });
                 try w.print("  {s}(Requires root privileges){s}\n", .{ DIM, RST });
                 try w.flush();
-                return;
+                linux.exit(EXIT_SETUP_ERROR);
             };
             @atomicStore(u32, &g_cgroup_active, 1, .release);
         }

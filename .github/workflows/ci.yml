@@ -17,7 +17,7 @@ jobs:
       run:
         working-directory: check-bw-replenish-timer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Zig
         run: |
           curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" |

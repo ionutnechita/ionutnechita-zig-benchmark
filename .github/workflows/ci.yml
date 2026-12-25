@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ZIG_VERSION: 0.17.1
+    defaults:
+      run:
+        working-directory: check-bw-replenish-timer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig
+        run: |
+          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" |
+            tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src
+      - name: Build
+        run: zig build
+      - name: Unit tests
+        run: zig build test
+      - name: Smoke test (unprivileged baseline)
+        run: |
+          ./zig-out/bin/check-bw-replenish-timer --help
+          ./zig-out/bin/check-bw-replenish-timer --skip-cgroup \
+            --rounds 1 --run 2 --workers 3 --fds 5 --json | python3 -m json.tool

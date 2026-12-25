@@ -28,18 +28,14 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the benchmark tool");
     run_step.dependOn(&run_cmd.step);
 
     const run_fast = b.addRunArtifact(exe_fast);
     run_fast.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_fast.addArgs(args);
-    }
+    run_fast.addPassthruArgs();
 
     const run_fast_step = b.step("run-fast", "Run the benchmark tool (ReleaseFast)");
     run_fast_step.dependOn(&run_fast.step);

@@ -1,8 +1,7 @@
 const std = @import("std");
-const fs = std.fs;
+const Io = std.Io;
 const mem = std.mem;
 const fmt = std.fmt;
-const posix = std.posix;
 const linux = std.os.linux;
 
 // ──────────────────────────────────────────────────────────────────────
@@ -149,7 +148,7 @@ fn installSignalHandler() void {
         .handler = &sigintHandler,
         .flags = SA_RESTART | SA_RESTORER,
         .restorer = &sigreturnRestorer,
-        .mask = .{0} ** (128 / @sizeOf(usize)),
+        .mask = @splat(0),
     };
     _ = linux.syscall4(.rt_sigaction, SIGINT, @intFromPtr(&sa), 0, 8);
     _ = &sa;
@@ -159,10 +158,20 @@ fn installSignalHandler() void {
 // Helpers
 // ──────────────────────────────────────────────────────────────────────
 
+/// Io implementation for file access, set once at the start of main.
+var g_io: Io = undefined;
+
+/// Wall-clock time in nanoseconds, read directly from the kernel.
+fn nowNs() i128 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+
 fn readFileIntoBuffer(path: []const u8, buf: []u8) !usize {
-    const file = try fs.openFileAbsolute(path, .{});
-    defer file.close();
-    return try file.readAll(buf);
+    const file = try Io.Dir.openFileAbsolute(g_io, path, .{});
+    defer file.close(g_io);
+    return try file.readPositionalAll(g_io, buf, 0);
 }
 
 fn trimWs(s: []const u8) []const u8 {
@@ -170,9 +179,9 @@ fn trimWs(s: []const u8) []const u8 {
 }
 
 fn writeSysfs(path: []const u8, data: []const u8) !void {
-    const file = try fs.openFileAbsolute(path, .{ .mode = .write_only });
-    defer file.close();
-    _ = try file.writeAll(data);
+    const file = try Io.Dir.openFileAbsolute(g_io, path, .{ .mode = .write_only });
+    defer file.close(g_io);
+    try file.writeStreamingAll(g_io, data);
 }
 
 fn buildPath(buf: []u8, parts: []const []const u8) ![]const u8 {
@@ -201,7 +210,7 @@ fn mmapShared() ?*SharedState {
     const rc = linux.mmap(
         null,
         4096,
-        linux.PROT.READ | linux.PROT.WRITE,
+        .{ .READ = true, .WRITE = true },
         .{ .TYPE = .SHARED, .ANONYMOUS = true },
         -1,
         0,
@@ -222,7 +231,7 @@ fn munmapShared(state: *SharedState) void {
 // ──────────────────────────────────────────────────────────────────────
 
 fn setCpuAffinity(cpu: u32) void {
-    var mask = [_]usize{0} ** (@typeInfo(linux.cpu_set_t).array.len);
+    var mask: [@typeInfo(linux.cpu_set_t).array.len]usize = @splat(0);
     const word_idx = cpu / (@sizeOf(usize) * 8);
     const bit_idx: std.math.Log2Int(usize) = @intCast(cpu % (@sizeOf(usize) * 8));
     if (word_idx < mask.len) {
@@ -396,7 +405,7 @@ const TEST_CGROUP = "cfs_bw_replenish_test";
 fn setupTestCgroup(base: []const u8, ver: CgroupVersion, quota: u32, period: u32) !void {
     var dir_buf: [512]u8 = undefined;
     const dir = try buildPath(&dir_buf, &.{ base, TEST_CGROUP });
-    fs.makeDirAbsolute(dir) catch |err| {
+    Io.Dir.createDirAbsolute(g_io, dir, .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
 
@@ -467,7 +476,7 @@ fn readThrottleStats(base: []const u8, ver: CgroupVersion) ThrottleStats {
 fn cleanupTestCgroup(base: []const u8) void {
     var d_buf: [512]u8 = undefined;
     const d = buildPath(&d_buf, &.{ base, TEST_CGROUP }) catch return;
-    fs.deleteDirAbsolute(d) catch {};
+    Io.Dir.deleteDirAbsolute(g_io, d) catch {};
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -646,7 +655,7 @@ fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
         if (pid == 0) {
             // Child: do a tiny bit of work to exercise mmap_lock, then exit
             // mmap() + munmap() takes mmap_lock write (rwsem, no PI on RT)
-            const rc = linux.mmap(null, 4096, linux.PROT.READ | linux.PROT.WRITE,
+            const rc = linux.mmap(null, 4096, .{ .READ = true, .WRITE = true },
                 .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             if (rc != std.math.maxInt(usize)) {
                 _ = linux.munmap(@ptrFromInt(rc), 4096);
@@ -655,7 +664,7 @@ fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
         }
         if (!isErr(pid)) {
             // Reap child immediately — waitpid also touches tasklist_lock
-            var status: u32 = 0;
+            var status: i32 = 0;
             _ = linux.waitpid(@intCast(pid), &status, 0);
             _ = @atomicRmw(u64, &shared.ops, .Add, 1, .monotonic);
         }
@@ -711,8 +720,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
             // Child: close write end of go pipe, wait for go signal
             _ = linux.close(go_pipe[1]);
             var go_buf: [1]u8 = undefined;
-            const go_file = fs.File{ .handle = go_pipe[0] };
-            _ = go_file.readAll(&go_buf) catch {};
+            // Blocks until the parent closes the write end (EOF).
+            _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
             _ = linux.close(go_pipe[0]);
             workerEpollChurn(shared, shared_epfd, cfg.cpu, cfg.fds);
         }
@@ -723,7 +732,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
 
         // Add child to throttled cgroup
         addPidToCgroup(cgroup_base, child_pid) catch {
-            _ = linux.kill(child_pid, 9);
+            _ = linux.kill(child_pid, .KILL);
             num_children -= 1;
         };
     }
@@ -735,8 +744,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         if (pid_rc == 0) {
             _ = linux.close(go_pipe[1]);
             var go_buf: [1]u8 = undefined;
-            const go_file = fs.File{ .handle = go_pipe[0] };
-            _ = go_file.readAll(&go_buf) catch {};
+            // Blocks until the parent closes the write end (EOF).
+            _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
             _ = linux.close(go_pipe[0]);
             workerNetlinkChurn(shared, shared_epfd, cfg.cpu);
         }
@@ -746,7 +755,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         num_children += 1;
 
         addPidToCgroup(cgroup_base, child_pid) catch {
-            _ = linux.kill(child_pid, 9);
+            _ = linux.kill(child_pid, .KILL);
             num_children -= 1;
         };
     }
@@ -758,8 +767,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         if (pid_rc == 0) {
             _ = linux.close(go_pipe[1]);
             var go_buf: [1]u8 = undefined;
-            const go_file = fs.File{ .handle = go_pipe[0] };
-            _ = go_file.readAll(&go_buf) catch {};
+            // Blocks until the parent closes the write end (EOF).
+            _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
             _ = linux.close(go_pipe[0]);
             workerForkChurn(shared, cfg.cpu);
         }
@@ -769,13 +778,13 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         num_children += 1;
 
         addPidToCgroup(cgroup_base, child_pid) catch {
-            _ = linux.kill(child_pid, 9);
+            _ = linux.kill(child_pid, .KILL);
             num_children -= 1;
         };
     }
 
     // Start all workers: close write end of go pipe → children get EOF
-    const start_time = std.time.nanoTimestamp();
+    const start_time = nowNs();
     _ = linux.close(go_pipe[1]);
     _ = linux.close(go_pipe[0]);
 
@@ -787,9 +796,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     const timeout_ns: i128 = @as(i128, cfg.timeout_secs) * 1_000_000_000;
 
     // stderr for live progress (doesn't interfere with stdout table)
-    const stderr_file = fs.File{ .handle = posix.STDERR_FILENO };
     var stderr_buf: [512]u8 = undefined;
-    var stderr_writer = stderr_file.writer(&stderr_buf);
+    var stderr_writer = Io.File.stderr().writer(g_io, &stderr_buf);
     const sw = &stderr_writer.interface;
 
     while (true) {
@@ -797,7 +805,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         var ts = linux.timespec{ .sec = 2, .nsec = 0 };
         _ = linux.nanosleep(&ts, null);
 
-        const now = std.time.nanoTimestamp();
+        const now = nowNs();
         const elapsed = now - start_time;
         const elapsed_secs: u64 = @intCast(@divTrunc(elapsed, 1_000_000_000));
 
@@ -859,7 +867,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     result.stall_count = stall_count;
     result.total_ops = @atomicLoad(u64, &shared.ops, .acquire);
 
-    const end_time = std.time.nanoTimestamp();
+    const end_time = nowNs();
     result.wall_time_ns = @intCast(end_time - start_time);
 
     // Stop workers
@@ -870,11 +878,11 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     _ = linux.nanosleep(&wait_ts, null);
 
     for (0..num_children) |i| {
-        var status: u32 = 0;
+        var status: i32 = 0;
         const wr = linux.waitpid(child_pids[i], &status, WNOHANG);
         if (wr == 0) {
             // Still running → kill
-            _ = linux.kill(child_pids[i], 15); // SIGTERM
+            _ = linux.kill(child_pids[i], .TERM); // SIGTERM
         }
     }
 
@@ -882,10 +890,10 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     _ = linux.nanosleep(&wait_ts, null);
 
     for (0..num_children) |i| {
-        var status: u32 = 0;
+        var status: i32 = 0;
         const wr = linux.waitpid(child_pids[i], &status, WNOHANG);
         if (wr == 0) {
-            _ = linux.kill(child_pids[i], 9); // SIGKILL
+            _ = linux.kill(child_pids[i], .KILL); // SIGKILL
             _ = linux.waitpid(child_pids[i], &status, 0);
         }
     }
@@ -923,16 +931,15 @@ fn determinePatchStatus(kernel: *const KernelInfo, timer: *const TimerInfo) Patc
 // CLI arg parsing
 // ──────────────────────────────────────────────────────────────────────
 
-fn parseArgs() Config {
+fn parseArgs(args: std.process.Args) Config {
     var cfg = Config{};
-    const argv = std.os.argv;
+    const argv = args.vector;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const arg = mem.span(argv[i]);
         if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h")) {
-            const file = fs.File{ .handle = posix.STDOUT_FILENO };
             var buf: [4096]u8 = undefined;
-            var writer = file.writer(&buf);
+            var writer = Io.File.stdout().writer(g_io, &buf);
             const w = &writer.interface;
             w.print("Usage: check-bw-replenish-timer [OPTIONS]\n\n", .{}) catch {};
             w.print("Options:\n", .{}) catch {};
@@ -1018,12 +1025,12 @@ fn showKthreads(w: anytype, cpu: u32) void {
         fmt.bufPrint(&name_bufs[1], "ksoftirqd/{d}", .{cpu}) catch return,
     };
 
-    var dir = fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return;
-    defer dir.close();
+    var dir = Io.Dir.openDirAbsolute(g_io, "/proc", .{ .iterate = true }) catch return;
+    defer dir.close(g_io);
     var iter = dir.iterate();
 
     var found_any = false;
-    while (iter.next() catch null) |entry| {
+    while (iter.next(g_io) catch null) |entry| {
         // Only look at numeric dirs (PIDs)
         const pid = fmt.parseInt(u32, entry.name, 10) catch continue;
 
@@ -1092,12 +1099,12 @@ fn scanDmesg(w: anytype) void {
 // Main
 // ──────────────────────────────────────────────────────────────────────
 
-pub fn main() !void {
-    const cfg = parseArgs();
+pub fn main(init: std.process.Init) !void {
+    g_io = init.io;
+    const cfg = parseArgs(init.minimal.args);
 
-    const file = fs.File{ .handle = posix.STDOUT_FILENO };
     var buf: [16384]u8 = undefined;
-    var writer = file.writer(&buf);
+    var writer = Io.File.stdout().writer(g_io, &buf);
     const w = &writer.interface;
 
     try w.print("\n{s}{s}  CFS Bandwidth Replenish Timer — Checker & Reproducer{s}\n", .{ B, CYN, RST });
@@ -1429,9 +1436,8 @@ pub fn main() !void {
 
     // ── JSON output ──
     if (cfg.json) {
-        const json_file = fs.File{ .handle = posix.STDOUT_FILENO };
         var json_buf: [8192]u8 = undefined;
-        var json_writer = json_file.writer(&json_buf);
+        var json_writer = Io.File.stdout().writer(g_io, &json_buf);
         const jw = &json_writer.interface;
 
         const completed_r = pass_count + fail_count;

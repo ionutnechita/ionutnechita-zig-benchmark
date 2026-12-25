@@ -161,6 +161,12 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
+/// Scratch buffer for the large files (/proc/timer_list, the kernel config,
+/// /proc/mounts). Their size grows with the machine — a current distro
+/// config is over 256 KiB and timer_list scales with the CPU count — so it
+/// is kept off the stack and generous. Callers copy out what they keep.
+var g_file_buf: [8 * 1024 * 1024]u8 = undefined;
+
 fn readFileIntoBuffer(path: []const u8, buf: []u8) !usize {
     const file = try Io.Dir.openFileAbsolute(g_io, path, .{});
     defer file.close(g_io);
@@ -246,17 +252,24 @@ fn detectKernel() KernelInfo {
         info.version_len = n;
     } else |_| {}
 
-    var config_buf: [256 * 1024]u8 = undefined;
     var config_data: []const u8 = &.{};
 
     var uname_buf: [128]u8 = undefined;
     if (readFileIntoBuffer("/proc/sys/kernel/osrelease", &uname_buf)) |n| {
         const release = trimWs(uname_buf[0..n]);
-        var path_buf: [256]u8 = undefined;
-        const config_path = fmt.bufPrint(&path_buf, "/boot/config-{s}", .{release}) catch "/boot/config";
-        if (readFileIntoBuffer(config_path, &config_buf)) |cn| {
-            config_data = config_buf[0..cn];
-        } else |_| {}
+        // Distro kernels ship the config in /boot; image-based systems
+        // (ostree and the like) keep it next to the modules instead.
+        const patterns = [_][]const u8{ "/boot/config-{s}", "/lib/modules/{s}/config" };
+        inline for (patterns) |pattern| {
+            if (config_data.len == 0) {
+                var path_buf: [256]u8 = undefined;
+                if (fmt.bufPrint(&path_buf, pattern, .{release})) |config_path| {
+                    if (readFileIntoBuffer(config_path, &g_file_buf)) |cn| {
+                        config_data = g_file_buf[0..cn];
+                    } else |_| {}
+                } else |_| {}
+            }
+        }
     } else |_| {}
 
     if (config_data.len > 0) {
@@ -299,9 +312,8 @@ fn detectKernel() KernelInfo {
 
 fn detectCgroup() CgroupInfo {
     var info = CgroupInfo{};
-    var mounts_buf: [16384]u8 = undefined;
-    const n = readFileIntoBuffer("/proc/mounts", &mounts_buf) catch return info;
-    const mounts = mounts_buf[0..n];
+    const n = readFileIntoBuffer("/proc/mounts", &g_file_buf) catch return info;
+    const mounts = g_file_buf[0..n];
 
     const has_v1_cpu = mem.indexOf(u8, mounts, "cgroup ") != null;
     const has_v2 = mem.indexOf(u8, mounts, "cgroup2 ") != null;
@@ -358,13 +370,9 @@ fn detectCgroup() CgroupInfo {
 // Timer detection from /proc/timer_list
 // ──────────────────────────────────────────────────────────────────────
 
-/// /proc/timer_list grows with the CPU count; keep the read buffer out of
-/// the stack and large enough for big machines.
-var g_timer_list_buf: [8 * 1024 * 1024]u8 = undefined;
-
 fn detectTimerMode() TimerInfo {
-    const n = readFileIntoBuffer("/proc/timer_list", &g_timer_list_buf) catch return .{};
-    return parseTimerList(g_timer_list_buf[0..n]);
+    const n = readFileIntoBuffer("/proc/timer_list", &g_file_buf) catch return .{};
+    return parseTimerList(g_file_buf[0..n]);
 }
 
 /// Find the sched_cfs_period_timer entries in /proc/timer_list text and tell
@@ -783,7 +791,7 @@ fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
             // Child: do a tiny bit of work to exercise mmap_lock, then exit
             // mmap() + munmap() takes mmap_lock write (rwsem, no PI on RT)
             const rc = linux.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-            if (rc != std.math.maxInt(usize)) {
+            if (!isErr(rc)) {
                 _ = linux.munmap(@ptrFromInt(rc), 4096);
             }
             linux.exit(0);

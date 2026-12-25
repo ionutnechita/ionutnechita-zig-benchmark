@@ -515,9 +515,11 @@ fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u
     var pipe_w: [1000]i32 = undefined;
     var actual: u32 = 0;
 
+    // Non-blocking: the drain loops below read pipes that may be empty and
+    // must not sleep there, or the worker never sees the stop flag again.
     for (0..max_fds) |i| {
         var p: [2]i32 = undefined;
-        if (!isErr(linux.pipe2(&p, .{}))) {
+        if (!isErr(linux.pipe2(&p, .{ .NONBLOCK = true }))) {
             pipe_r[i] = p[0];
             pipe_w[i] = p[1];
             actual += 1;

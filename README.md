@@ -184,6 +184,7 @@ round runs.
 | `PASS` | The operation counter kept moving until the end of the round. |
 | `STALL!` | The counter did not move for three consecutive samples (6 seconds). |
 | `ERROR` | No worker could be started or placed in the test cgroup; nothing was tested. |
+| `INTR` | `SIGINT` or `SIGTERM` ended the round before its run time was over. It counts as neither passed nor failed. |
 
 ### Exit status
 
@@ -228,10 +229,10 @@ status 2.
 | `timer` | string | `HARD`, `SOFT` or `unknown` (no `sched_cfs_period_timer` seen). |
 | `patch` | string | `applied` (RT kernel, hard timer), `not_applied` (soft timer), `not_observable` (non-RT kernel, hard timer), `not_applicable` (no `CONFIG_CFS_BANDWIDTH`), `indeterminate` (timer not seen). |
 | `rounds` | number | Rounds requested. |
-| `passed`, `failed`, `errors` | number | Rounds per result; `failed` counts stalls. |
-| `interrupted` | boolean | The run was cut short by a signal. |
-| `total_ops` | number | Operations summed over all rounds. |
-| `ops_per_sec` | object | `min`, `avg`, `max` over the rounds that ran. |
+| `passed`, `failed`, `errors` | number | Rounds per result; `failed` counts stalls. A round cut short by a signal is in none of the three. |
+| `interrupted` | boolean | The run was cut short by a signal; the rounds not counted above did not run, or did not run to the end. |
+| `total_ops` | number | Operations summed over all rounds, including a round cut short. |
+| `ops_per_sec` | object | `min`, `avg`, `max` over the rounds that ran to the end. |
 | `throttled_periods` | number | Sum of `nr_throttled` deltas from the cgroup's `cpu.stat`. |
 | `throttled_time` | number | Sum of throttled time deltas, in `throttled_time_unit`. |
 | `throttled_time_unit` | string | `us` on cgroup v2, `ns` on v1. |

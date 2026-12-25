@@ -95,8 +95,38 @@ const RoundResult = struct {
     num_netlink: u32 = 0,
     num_fork: u32 = 0,
     deadlocked: bool = false,
+    /// A signal ended the round before its run time was over.
+    interrupted: bool = false,
     timer_mode: TimerMode = .unknown,
 };
+
+const RoundOutcome = enum { pass, stall, no_workers, interrupted };
+
+/// How a round counts in the totals. A round that a signal cut short
+/// showed neither a stall nor a full run without one, so it is neither a
+/// pass nor a failure.
+fn classifyRound(result: *const RoundResult) RoundOutcome {
+    if (result.deadlocked) return .stall;
+    // A round in which no worker could be started tested nothing.
+    if (result.started_workers == 0) return .no_workers;
+    if (result.interrupted) return .interrupted;
+    return .pass;
+}
+
+test "classifyRound" {
+    const testing = std.testing;
+
+    try testing.expectEqual(RoundOutcome.pass, classifyRound(&.{ .started_workers = 4 }));
+    try testing.expectEqual(RoundOutcome.stall, classifyRound(&.{ .started_workers = 4, .deadlocked = true }));
+    try testing.expectEqual(RoundOutcome.no_workers, classifyRound(&.{ .started_workers = 0 }));
+
+    // Cut short by a signal: not a pass, even though nothing stalled.
+    try testing.expectEqual(RoundOutcome.interrupted, classifyRound(&.{ .started_workers = 4, .interrupted = true }));
+    // A stall seen before the signal is still a stall, and a round without
+    // workers is still an error.
+    try testing.expectEqual(RoundOutcome.stall, classifyRound(&.{ .started_workers = 4, .deadlocked = true, .interrupted = true }));
+    try testing.expectEqual(RoundOutcome.no_workers, classifyRound(&.{ .started_workers = 0, .interrupted = true }));
+}
 
 const SockaddrNl = extern struct {
     family: u16 = AF_NETLINK,
@@ -976,10 +1006,13 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         }
         last_ops = cur_ops;
 
-        // Early exit on SIGINT
-        if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) break;
-
         if (elapsed >= run_ns) break;
+
+        // Early exit on SIGINT/SIGTERM: the round did not run its full time.
+        if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) {
+            result.interrupted = true;
+            break;
+        }
         if (elapsed >= timeout_ns) {
             // Cut the round short; only a round that had stopped making
             // progress counts as a stall.
@@ -1441,6 +1474,7 @@ pub fn main(init: std.process.Init) !void {
     var pass_count: u32 = 0;
     var fail_count: u32 = 0;
     var error_count: u32 = 0;
+    var interrupted_count: u32 = 0;
     var total_ops: u64 = 0;
     var live_timer_mode: TimerMode = .unknown;
     var min_ops_s: u64 = std.math.maxInt(u64);
@@ -1476,26 +1510,29 @@ pub fn main(init: std.process.Init) !void {
             ))
         else
             0;
-        if (ops_s < min_ops_s) min_ops_s = ops_s;
-        if (ops_s > max_ops_s) max_ops_s = ops_s;
-        sum_ops_s += ops_s;
+        const outcome = classifyRound(&result);
+        const no_workers = outcome == .no_workers;
 
-        // A round in which no worker could be started tested nothing.
-        const no_workers = result.started_workers == 0;
+        // The rate of a round cut short by a signal stays out of the
+        // min/avg/max of the completed rounds.
+        if (outcome != .interrupted) {
+            if (ops_s < min_ops_s) min_ops_s = ops_s;
+            if (ops_s > max_ops_s) max_ops_s = ops_s;
+            sum_ops_s += ops_s;
+        }
 
-        const res_str = if (result.deadlocked)
-            RED ++ B ++ "STALL!" ++ RST
-        else if (no_workers)
-            RED ++ B ++ "ERROR" ++ RST
-        else
-            GRN ++ "PASS" ++ RST;
+        const res_str = switch (outcome) {
+            .stall => RED ++ B ++ "STALL!" ++ RST,
+            .no_workers => RED ++ B ++ "ERROR" ++ RST,
+            .interrupted => YEL ++ "INTR" ++ RST,
+            .pass => GRN ++ "PASS" ++ RST,
+        };
 
-        if (result.deadlocked) {
-            fail_count += 1;
-        } else if (no_workers) {
-            error_count += 1;
-        } else {
-            pass_count += 1;
+        switch (outcome) {
+            .stall => fail_count += 1,
+            .no_workers => error_count += 1,
+            .interrupted => interrupted_count += 1,
+            .pass => pass_count += 1,
         }
 
         // Capture timer mode from any round that observed it
@@ -1650,7 +1687,11 @@ pub fn main(init: std.process.Init) !void {
         .not_observable => YEL ++ "Not observable (non-RT)" ++ RST,
         .indeterminate => YEL ++ "Indeterminate" ++ RST,
     }});
-    try w.print("  Rounds:      {d}/{d} passed\n", .{ pass_count, cfg.rounds });
+    if (interrupted_count > 0) {
+        try w.print("  Rounds:      {d}/{d} passed, {d} interrupted\n", .{ pass_count, cfg.rounds, interrupted_count });
+    } else {
+        try w.print("  Rounds:      {d}/{d} passed\n", .{ pass_count, cfg.rounds });
+    }
     try w.print("  Total ops:   {d}\n", .{total_ops});
 
     const completed_rounds = pass_count + fail_count + error_count;
@@ -1668,7 +1709,7 @@ pub fn main(init: std.process.Init) !void {
         try w.print("    dmesg | grep -iE 'rcu|stall|hung|blocked|deadlock'\n", .{});
         try w.print("    grep -A2 sched_cfs_period_timer /proc/timer_list | head -20\n", .{});
     } else if (interrupted) {
-        try w.print("\n  {s}Interrupted{s} — {d} of {d} rounds ran, no stall seen in those.\n", .{ YEL, RST, completed_rounds, cfg.rounds });
+        try w.print("\n  {s}Interrupted{s} — {d} of {d} rounds completed, no stall seen in those.\n", .{ YEL, RST, completed_rounds, cfg.rounds });
     } else if (error_count > 0) {
         try w.print("\n  {s}{s}INCOMPLETE{s} — {d}/{d} rounds could not start any worker\n", .{ B, RED, RST, error_count, cfg.rounds });
         try w.print("  No stall was seen, but those rounds tested nothing.\n", .{});

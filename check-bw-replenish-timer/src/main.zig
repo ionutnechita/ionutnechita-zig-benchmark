@@ -162,11 +162,12 @@ fn installSignalHandler() void {
 /// Io implementation for file access, set once at the start of main.
 var g_io: Io = undefined;
 
-/// Wall-clock time in nanoseconds, read directly from the kernel.
-fn nowNs() i128 {
+/// Monotonic time in nanoseconds, read directly from the kernel. Used only
+/// for measuring intervals, so it must not jump when the wall clock is set.
+fn nowNs() u64 {
     var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    if (isErr(linux.clock_gettime(.MONOTONIC, &ts))) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
 fn readFileIntoBuffer(path: []const u8, buf: []u8) !usize {
@@ -781,8 +782,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     var last_ops: u64 = 0;
     var stall_count: u32 = 0;
     var timer_sampled = false;
-    const run_ns: i128 = @as(i128, cfg.run_secs) * 1_000_000_000;
-    const timeout_ns: i128 = @as(i128, cfg.timeout_secs) * 1_000_000_000;
+    const run_ns: u64 = @as(u64, cfg.run_secs) * 1_000_000_000;
+    const timeout_ns: u64 = @as(u64, cfg.timeout_secs) * 1_000_000_000;
 
     // stderr for live progress (doesn't interfere with stdout table)
     var stderr_buf: [512]u8 = undefined;
@@ -795,8 +796,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         _ = linux.nanosleep(&ts, null);
 
         const now = nowNs();
-        const elapsed = now - start_time;
-        const elapsed_secs: u64 = @intCast(@divTrunc(elapsed, 1_000_000_000));
+        const elapsed = now -| start_time;
+        const elapsed_secs: u64 = elapsed / 1_000_000_000;
 
         const cur_ops = @atomicLoad(u64, &shared.ops, .acquire);
         const delta_ops = cur_ops -| last_ops;
@@ -828,7 +829,8 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
             }
         }
 
-        if (cur_ops == last_ops and cur_ops > 0) {
+        const stalled = cur_ops == last_ops and cur_ops > 0;
+        if (stalled) {
             stall_count += 1;
             if (stall_count >= 3) {
                 // No progress for 6+ seconds = deadlock/stall
@@ -845,7 +847,9 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
 
         if (elapsed >= run_ns) break;
         if (elapsed >= timeout_ns) {
-            if (cur_ops == last_ops) result.deadlocked = true;
+            // Cut the round short; only a round that had stopped making
+            // progress counts as a stall.
+            if (stalled) result.deadlocked = true;
             break;
         }
     }
@@ -857,7 +861,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     result.total_ops = @atomicLoad(u64, &shared.ops, .acquire);
 
     const end_time = nowNs();
-    result.wall_time_ns = @intCast(end_time - start_time);
+    result.wall_time_ns = end_time -| start_time;
 
     // Stop workers
     @atomicStore(u32, &shared.stop, 1, .release);
@@ -1250,8 +1254,12 @@ pub fn main(init: std.process.Init) !void {
         total_ops += result.total_ops;
         total_throttled += result.nr_throttled;
         total_throttled_time += result.throttled_time;
+        // Widen before scaling: ops * 1e9 overflows u64 on long rounds.
         const ops_s: u64 = if (result.wall_time_ns > 0)
-            result.total_ops * 1_000_000_000 / result.wall_time_ns
+            @intCast(@min(
+                @as(u128, result.total_ops) * 1_000_000_000 / result.wall_time_ns,
+                std.math.maxInt(u64),
+            ))
         else
             0;
         if (ops_s < min_ops_s) min_ops_s = ops_s;

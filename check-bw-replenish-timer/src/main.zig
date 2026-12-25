@@ -217,13 +217,13 @@ fn mmapShared() ?*SharedState {
     );
     if (isErr(rc)) return null;
     const ptr: [*]u8 = @ptrFromInt(rc);
-    const state: *SharedState = @alignCast(@ptrCast(ptr));
+    const state: *SharedState = @ptrCast(@alignCast(ptr));
     state.* = .{ .ops = 0, .stop = 0, .stall = 0 };
     return state;
 }
 
 fn munmapShared(state: *SharedState) void {
-    _ = linux.munmap(@alignCast(@ptrCast(state)), 4096);
+    _ = linux.munmap(@ptrCast(@alignCast(state)), 4096);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -633,7 +633,6 @@ fn workerNetlinkChurn(shared: *SharedState, shared_epfd: i32, cpu: u32) noreturn
     linux.exit(0);
 }
 
-
 // ──────────────────────────────────────────────────────────────────────
 // Child worker: fork churn (reproduces tasklist_lock contention)
 //
@@ -655,8 +654,7 @@ fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
         if (pid == 0) {
             // Child: do a tiny bit of work to exercise mmap_lock, then exit
             // mmap() + munmap() takes mmap_lock write (rwsem, no PI on RT)
-            const rc = linux.mmap(null, 4096, .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            const rc = linux.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             if (rc != std.math.maxInt(usize)) {
                 _ = linux.munmap(@ptrFromInt(rc), 4096);
             }
@@ -1071,9 +1069,9 @@ fn scanDmesg(w: anytype) void {
 
     const data = dmesg_buf[0..n];
     const patterns = [_][]const u8{
-        "rcu_sched", "rcu_preempt", "RCU", "stall", "hung_task",
-        "blocked for more than", "deadlock", "softlockup", "hard LOCKUP",
-        "sched_cfs_period_timer", "cfs_bandwidth",
+        "rcu_sched",             "rcu_preempt", "RCU",        "stall",       "hung_task",
+        "blocked for more than", "deadlock",    "softlockup", "hard LOCKUP", "sched_cfs_period_timer",
+        "cfs_bandwidth",
     };
 
     var found_any = false;
@@ -1343,14 +1341,13 @@ pub fn main(init: std.process.Init) !void {
     if (timer.found) {
         const source = if (live_timer_mode != .unknown) " (captured live during benchmark)" else " (from /proc/timer_list)";
         try w.print("  {s}CFS period_timer:{s} mode = {s} {s}{s}{s}\n", .{
-            B, RST,
+            B,   RST,
             switch (timer.mode) {
                 .hard => GRN ++ "HARD (hardirq)" ++ RST,
                 .soft => YEL ++ "SOFT (softirq)" ++ RST,
                 .unknown => DIM ++ "unknown" ++ RST,
             },
-            DIM,
-            source,
+            DIM, source,
             RST,
         });
         if (timer.raw_entries_len > 0) {

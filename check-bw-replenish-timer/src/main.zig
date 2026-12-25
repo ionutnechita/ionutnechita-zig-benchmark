@@ -110,49 +110,40 @@ const SockaddrNl = extern struct {
 // ──────────────────────────────────────────────────────────────────────
 
 var g_interrupted: u32 = 0;
-var g_cgroup_base: [512]u8 = undefined;
-var g_cgroup_base_len: usize = 0;
 var g_cgroup_active: u32 = 0;
 
-fn sigintHandler(_: c_int) callconv(.c) void {
+fn stopHandler(_: linux.SIG) callconv(.c) void {
     // Only set the flag — no file I/O here (not async-signal-safe).
     // Cleanup happens in the main loop when it checks g_interrupted.
     @atomicStore(u32, &g_interrupted, 1, .release);
 }
 
-// x86_64 restorer: calls rt_sigreturn so the kernel can unwind the signal frame
-fn sigreturnRestorer() callconv(.naked) noreturn {
-    @setRuntimeSafety(false);
-    asm volatile (
-        \\mov $15, %%rax
-        \\syscall
-    );
+/// Route SIGINT and SIGTERM to the flag so the parent can stop its workers
+/// and remove the test cgroup before exiting.
+fn installSignalHandlers() void {
+    const sa = linux.Sigaction{
+        .handler = .{ .handler = &stopHandler },
+        .mask = linux.sigemptyset(),
+        .flags = linux.SA.RESTART,
+    };
+    _ = linux.sigaction(.INT, &sa, null);
+    _ = linux.sigaction(.TERM, &sa, null);
 }
 
-fn installSignalHandler() void {
-    const SIGINT = 2;
-    const SA_RESTART: usize = 0x10000000;
-    const SA_RESTORER: usize = 0x04000000;
-
-    // Kernel struct sigaction layout for x86_64:
-    //   sa_handler  (8 bytes)
-    //   sa_flags    (8 bytes, unsigned long)
-    //   sa_restorer (8 bytes)
-    //   sa_mask     (128 bytes)
-    const KSigaction = extern struct {
-        handler: *const fn (c_int) callconv(.c) void,
-        flags: usize,
-        restorer: *const fn () callconv(.naked) noreturn,
-        mask: [128 / @sizeOf(usize)]usize,
+/// Called in a freshly forked worker. Workers must die from the signals the
+/// parent only records, and must not outlive the parent: a worker whose
+/// parent is gone would otherwise spin forever waiting for the stop flag.
+fn detachWorkerFromParent(parent_pid: i32) void {
+    const dfl = linux.Sigaction{
+        .handler = .{ .handler = linux.SIG.DFL },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
     };
-    var sa = KSigaction{
-        .handler = &sigintHandler,
-        .flags = SA_RESTART | SA_RESTORER,
-        .restorer = &sigreturnRestorer,
-        .mask = @splat(0),
-    };
-    _ = linux.syscall4(.rt_sigaction, SIGINT, @intFromPtr(&sa), 0, 8);
-    _ = &sa;
+    _ = linux.sigaction(.INT, &dfl, null);
+    _ = linux.sigaction(.TERM, &dfl, null);
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
+    // The parent may have died before the prctl took effect.
+    if (linux.getppid() != parent_pid) linux.exit(1);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -689,8 +680,10 @@ fn spawnWorker(
     shared_epfd: i32,
     go_pipe: [2]i32,
 ) ?i32 {
+    const parent_pid = linux.getpid();
     const pid_rc = linux.fork();
     if (pid_rc == 0) {
+        detachWorkerFromParent(parent_pid);
         // Child: close write end of go pipe, wait for go signal
         _ = linux.close(go_pipe[1]);
         var go_buf: [1]u8 = undefined;
@@ -1205,10 +1198,8 @@ pub fn main(init: std.process.Init) !void {
     const base_path = cgroup.cpu_cgroup_path[0..cgroup.cpu_cgroup_path_len];
     const time_unit = if (cgroup.version == .v2) "us" else "ns";
 
-    // Install SIGINT handler for clean cgroup cleanup
-    @memcpy(g_cgroup_base[0..base_path.len], base_path);
-    g_cgroup_base_len = base_path.len;
-    installSignalHandler();
+    // Catch SIGINT/SIGTERM so workers are stopped and the cgroup removed
+    installSignalHandlers();
 
     // ── Run rounds ──
     try w.print("\n{s}{s}=== Reproducer: {d} Rounds (fork + namespace + epoll + netlink) ==={s}\n", .{ B, CYN, cfg.rounds, RST });
@@ -1231,12 +1222,7 @@ pub fn main(init: std.process.Init) !void {
     var total_throttled_time: u64 = 0;
 
     for (0..cfg.rounds) |round| {
-        // Check for SIGINT
-        if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) {
-            try w.print("\n  {s}Interrupted by signal — cleaning up...{s}\n", .{ YEL, RST });
-            try w.flush();
-            break;
-        }
+        if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) break;
 
         // Setup cgroup for this round
         if (!cfg.skip_cgroup) {
@@ -1334,6 +1320,12 @@ pub fn main(init: std.process.Init) !void {
             var pause_ts = linux.timespec{ .sec = 0, .nsec = 100_000_000 };
             _ = linux.nanosleep(&pause_ts, null);
         }
+    }
+
+    const interrupted = @atomicLoad(u32, &g_interrupted, .acquire) != 0;
+    if (interrupted) {
+        try w.print("\n  {s}Interrupted by signal — cleaning up...{s}\n", .{ YEL, RST });
+        try w.flush();
     }
 
     // Final cgroup cleanup if interrupted mid-round
@@ -1442,6 +1434,8 @@ pub fn main(init: std.process.Init) !void {
         try w.print("\n  Diagnostics:\n", .{});
         try w.print("    dmesg | grep -iE 'rcu|stall|hung|blocked|deadlock'\n", .{});
         try w.print("    grep -A2 sched_cfs_period_timer /proc/timer_list | head -20\n", .{});
+    } else if (interrupted) {
+        try w.print("\n  {s}Interrupted{s} — {d} of {d} rounds ran, no stall seen in those.\n", .{ YEL, RST, completed_rounds, cfg.rounds });
     } else if (error_count > 0) {
         try w.print("\n  {s}{s}INCOMPLETE{s} — {d}/{d} rounds could not start any worker\n", .{ B, RED, RST, error_count, cfg.rounds });
         try w.print("  No stall was seen, but those rounds tested nothing.\n", .{});
@@ -1492,4 +1486,5 @@ pub fn main(init: std.process.Init) !void {
 
     if (fail_count > 0) linux.exit(1);
     if (error_count > 0) linux.exit(2);
+    if (interrupted) linux.exit(130);
 }

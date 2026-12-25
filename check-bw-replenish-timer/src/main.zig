@@ -90,6 +90,7 @@ const RoundResult = struct {
     throttled_time: u64 = 0,
     stall_count: u32 = 0,
     num_workers: u32 = 0,
+    started_workers: u32 = 0,
     num_epoll: u32 = 0,
     num_netlink: u32 = 0,
     num_fork: u32 = 0,
@@ -674,6 +675,49 @@ fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
 // Round execution: fork workers, monitor for stalls, collect results
 // ──────────────────────────────────────────────────────────────────────
 
+/// Fork one worker that waits for the go signal and then runs `kind`.
+/// Returns the child pid, or null if the worker could not be started or
+/// could not be placed in the test cgroup.
+fn spawnWorker(
+    kind: WorkerKind,
+    cfg: Config,
+    cgroup_base: []const u8,
+    shared: *SharedState,
+    shared_epfd: i32,
+    go_pipe: [2]i32,
+) ?i32 {
+    const pid_rc = linux.fork();
+    if (pid_rc == 0) {
+        // Child: close write end of go pipe, wait for go signal
+        _ = linux.close(go_pipe[1]);
+        var go_buf: [1]u8 = undefined;
+        // Blocks until the parent closes the write end (EOF).
+        _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
+        _ = linux.close(go_pipe[0]);
+        switch (kind) {
+            .epoll_churn => workerEpollChurn(shared, shared_epfd, cfg.cpu, cfg.fds),
+            .netlink_churn => workerNetlinkChurn(shared, shared_epfd, cfg.cpu),
+            .fork_churn => workerForkChurn(shared, cfg.cpu),
+        }
+    }
+    if (isErr(pid_rc)) return null;
+    const child_pid: i32 = @intCast(pid_rc);
+
+    // Baseline mode has no test cgroup to join.
+    if (cfg.skip_cgroup) return child_pid;
+
+    // Add child to throttled cgroup
+    addPidToCgroup(cgroup_base, child_pid) catch {
+        // A worker outside the cgroup would run unthrottled and skew the
+        // round, so drop it (and reap it, to not leave a zombie behind).
+        _ = linux.kill(child_pid, .KILL);
+        var status: i32 = 0;
+        _ = linux.waitpid(child_pid, &status, 0);
+        return null;
+    };
+    return child_pid;
+}
+
 fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared: *SharedState) RoundResult {
     var result = RoundResult{};
 
@@ -695,7 +739,7 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     }
 
     // Read throttle stats before
-    const before = readThrottleStats(cgroup_base, cg_ver);
+    const before: ThrottleStats = if (cfg.skip_cgroup) .{} else readThrottleStats(cgroup_base, cg_ver);
 
     // Fork workers — split into epoll, netlink, and fork churn
     const fork_workers: u32 = @min(8, cfg.workers / 4 + 1);
@@ -710,76 +754,21 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     var child_pids: [128]i32 = undefined;
     var num_children: u32 = 0;
 
-    // Fork epoll churn workers
-    for (0..epoll_workers) |_| {
-        if (num_children >= 128) break;
-        const pid_rc = linux.fork();
-        if (pid_rc == 0) {
-            // Child: close write end of go pipe, wait for go signal
-            _ = linux.close(go_pipe[1]);
-            var go_buf: [1]u8 = undefined;
-            // Blocks until the parent closes the write end (EOF).
-            _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
-            _ = linux.close(go_pipe[0]);
-            workerEpollChurn(shared, shared_epfd, cfg.cpu, cfg.fds);
+    const plan = [_]struct { kind: WorkerKind, count: u32 }{
+        .{ .kind = .epoll_churn, .count = epoll_workers },
+        .{ .kind = .netlink_churn, .count = netlink_workers },
+        .{ .kind = .fork_churn, .count = fork_workers },
+    };
+    for (plan) |entry| {
+        for (0..entry.count) |_| {
+            if (num_children >= child_pids.len) break;
+            if (spawnWorker(entry.kind, cfg, cgroup_base, shared, shared_epfd, go_pipe)) |child_pid| {
+                child_pids[num_children] = child_pid;
+                num_children += 1;
+            }
         }
-        if (isErr(pid_rc)) continue;
-        const child_pid: i32 = @intCast(pid_rc);
-        child_pids[num_children] = child_pid;
-        num_children += 1;
-
-        // Add child to throttled cgroup
-        addPidToCgroup(cgroup_base, child_pid) catch {
-            _ = linux.kill(child_pid, .KILL);
-            num_children -= 1;
-        };
     }
-
-    // Fork netlink churn workers
-    for (0..netlink_workers) |_| {
-        if (num_children >= 128) break;
-        const pid_rc = linux.fork();
-        if (pid_rc == 0) {
-            _ = linux.close(go_pipe[1]);
-            var go_buf: [1]u8 = undefined;
-            // Blocks until the parent closes the write end (EOF).
-            _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
-            _ = linux.close(go_pipe[0]);
-            workerNetlinkChurn(shared, shared_epfd, cfg.cpu);
-        }
-        if (isErr(pid_rc)) continue;
-        const child_pid: i32 = @intCast(pid_rc);
-        child_pids[num_children] = child_pid;
-        num_children += 1;
-
-        addPidToCgroup(cgroup_base, child_pid) catch {
-            _ = linux.kill(child_pid, .KILL);
-            num_children -= 1;
-        };
-    }
-
-    // Fork fork-churn workers (tasklist_lock + mmap_lock contention)
-    for (0..fork_workers) |_| {
-        if (num_children >= 128) break;
-        const pid_rc = linux.fork();
-        if (pid_rc == 0) {
-            _ = linux.close(go_pipe[1]);
-            var go_buf: [1]u8 = undefined;
-            // Blocks until the parent closes the write end (EOF).
-            _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
-            _ = linux.close(go_pipe[0]);
-            workerForkChurn(shared, cfg.cpu);
-        }
-        if (isErr(pid_rc)) continue;
-        const child_pid: i32 = @intCast(pid_rc);
-        child_pids[num_children] = child_pid;
-        num_children += 1;
-
-        addPidToCgroup(cgroup_base, child_pid) catch {
-            _ = linux.kill(child_pid, .KILL);
-            num_children -= 1;
-        };
-    }
+    result.started_workers = num_children;
 
     // Start all workers: close write end of go pipe → children get EOF
     const start_time = nowNs();
@@ -897,12 +886,14 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
     }
 
     // Move any leftover PIDs out of cgroup
-    for (0..num_children) |i| {
-        movePidToRoot(cgroup_base, child_pids[i]);
+    if (!cfg.skip_cgroup) {
+        for (0..num_children) |i| {
+            movePidToRoot(cgroup_base, child_pids[i]);
+        }
     }
 
     // Read throttle stats after
-    const after = readThrottleStats(cgroup_base, cg_ver);
+    const after: ThrottleStats = if (cfg.skip_cgroup) .{} else readThrottleStats(cgroup_base, cg_ver);
     result.nr_periods = after.nr_periods -| before.nr_periods;
     result.nr_throttled = after.nr_throttled -| before.nr_throttled;
     result.throttled_time = after.throttled_time -| before.throttled_time;
@@ -1224,6 +1215,7 @@ pub fn main(init: std.process.Init) !void {
 
     var pass_count: u32 = 0;
     var fail_count: u32 = 0;
+    var error_count: u32 = 0;
     var total_ops: u64 = 0;
     var live_timer_mode: TimerMode = .unknown;
     var min_ops_s: u64 = std.math.maxInt(u64);
@@ -1264,12 +1256,23 @@ pub fn main(init: std.process.Init) !void {
         if (ops_s > max_ops_s) max_ops_s = ops_s;
         sum_ops_s += ops_s;
 
+        // A round in which no worker could be started tested nothing.
+        const no_workers = result.started_workers == 0;
+
         const res_str = if (result.deadlocked)
             RED ++ B ++ "STALL!" ++ RST
+        else if (no_workers)
+            RED ++ B ++ "ERROR" ++ RST
         else
             GRN ++ "PASS" ++ RST;
 
-        if (result.deadlocked) fail_count += 1 else pass_count += 1;
+        if (result.deadlocked) {
+            fail_count += 1;
+        } else if (no_workers) {
+            error_count += 1;
+        } else {
+            pass_count += 1;
+        }
 
         // Capture timer mode from any round that observed it
         if (result.timer_mode != .unknown) live_timer_mode = result.timer_mode;
@@ -1300,6 +1303,11 @@ pub fn main(init: std.process.Init) !void {
         if (result.deadlocked) {
             try w.print("  {s}  *** STALL: no progress for 6+ seconds (ops frozen at {d}) ***{s}\n", .{
                 RED, result.total_ops, RST,
+            });
+        }
+        if (no_workers and !result.deadlocked) {
+            try w.print("  {s}  *** ERROR: no worker could be started ({d} planned) ***{s}\n", .{
+                RED, result.num_workers, RST,
             });
         }
 
@@ -1410,7 +1418,7 @@ pub fn main(init: std.process.Init) !void {
     try w.print("  Rounds:      {d}/{d} passed\n", .{ pass_count, cfg.rounds });
     try w.print("  Total ops:   {d}\n", .{total_ops});
 
-    const completed_rounds = pass_count + fail_count;
+    const completed_rounds = pass_count + fail_count + error_count;
     if (completed_rounds > 0) {
         const avg_ops_s = sum_ops_s / @as(u64, completed_rounds);
         if (min_ops_s == std.math.maxInt(u64)) min_ops_s = 0;
@@ -1424,6 +1432,9 @@ pub fn main(init: std.process.Init) !void {
         try w.print("\n  Diagnostics:\n", .{});
         try w.print("    dmesg | grep -iE 'rcu|stall|hung|blocked|deadlock'\n", .{});
         try w.print("    grep -A2 sched_cfs_period_timer /proc/timer_list | head -20\n", .{});
+    } else if (error_count > 0) {
+        try w.print("\n  {s}{s}INCOMPLETE{s} — {d}/{d} rounds could not start any worker\n", .{ B, RED, RST, error_count, cfg.rounds });
+        try w.print("  No stall was seen, but those rounds tested nothing.\n", .{});
     } else {
         try w.print("\n  {s}All rounds completed without stalls.{s}\n", .{ GRN, RST });
     }
@@ -1437,7 +1448,7 @@ pub fn main(init: std.process.Init) !void {
         var json_writer = Io.File.stdout().writer(g_io, &json_buf);
         const jw = &json_writer.interface;
 
-        const completed_r = pass_count + fail_count;
+        const completed_r = pass_count + fail_count + error_count;
         const avg = if (completed_r > 0) sum_ops_s / @as(u64, completed_r) else 0;
         const min_v = if (min_ops_s == std.math.maxInt(u64)) @as(u64, 0) else min_ops_s;
 
@@ -1470,4 +1481,5 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (fail_count > 0) linux.exit(1);
+    if (error_count > 0) linux.exit(2);
 }

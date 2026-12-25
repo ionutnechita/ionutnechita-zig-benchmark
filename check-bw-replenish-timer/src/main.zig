@@ -28,7 +28,7 @@ const WNOHANG: u32 = 1;
 
 const CgroupVersion = enum { v1, v2, unknown };
 const TimerMode = enum { soft, hard, unknown };
-const PatchStatus = enum { applied, not_applied, not_applicable, indeterminate };
+const PatchStatus = enum { applied, not_applied, not_applicable, not_observable, indeterminate };
 
 const WorkerKind = enum(u8) {
     epoll_churn = 0,
@@ -358,35 +358,168 @@ fn detectCgroup() CgroupInfo {
 // Timer detection from /proc/timer_list
 // ──────────────────────────────────────────────────────────────────────
 
+/// /proc/timer_list grows with the CPU count; keep the read buffer out of
+/// the stack and large enough for big machines.
+var g_timer_list_buf: [8 * 1024 * 1024]u8 = undefined;
+
 fn detectTimerMode() TimerInfo {
+    const n = readFileIntoBuffer("/proc/timer_list", &g_timer_list_buf) catch return .{};
+    return parseTimerList(g_timer_list_buf[0..n]);
+}
+
+/// Find the sched_cfs_period_timer entries in /proc/timer_list text and tell
+/// whether they are queued on a hard or a soft hrtimer clock base.
+///
+/// The kernel prints, per CPU, one " clock N:" section per clock base and
+/// lists the active timers under it as
+///   " #0: <addr>, sched_cfs_period_timer, S:01"
+/// The S: field is the timer *state*, not its mode. The mode shows only in
+/// which base the timer sits: the first half of the bases (0..3) expire in
+/// hard interrupt context, the second half (4..7, the *_SOFT bases) in
+/// softirq context. A PREEMPT_RT kernel moves every timer not started with
+/// HRTIMER_MODE_*_HARD to the soft bases.
+fn parseTimerList(data: []const u8) TimerInfo {
     var info = TimerInfo{};
-    var buf: [256 * 1024]u8 = undefined;
-    const n = readFileIntoBuffer("/proc/timer_list", &buf) catch return info;
-    const data = buf[0..n];
-    var lines = mem.splitScalar(u8, data, '\n');
     var soft_count: u32 = 0;
     var hard_count: u32 = 0;
+    var max_bases: u32 = 8;
+    var clock: ?u32 = null;
 
-    while (lines.next()) |line| {
-        if (mem.indexOf(u8, line, "sched_cfs_period_timer") != null) {
-            info.found = true;
-            const copy_len = @min(line.len, info.raw_entries.len - info.raw_entries_len);
-            if (copy_len > 0) {
-                @memcpy(info.raw_entries[info.raw_entries_len .. info.raw_entries_len + copy_len], line[0..copy_len]);
-                info.raw_entries_len += copy_len;
-                if (info.raw_entries_len < info.raw_entries.len) {
-                    info.raw_entries[info.raw_entries_len] = '\n';
-                    info.raw_entries_len += 1;
-                }
-            }
-            if (mem.indexOf(u8, line, ", S:") != null) soft_count += 1;
-            if (mem.indexOf(u8, line, ", H:") != null) hard_count += 1;
-            info.count += 1;
+    var lines = mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const line = trimWs(raw_line);
+
+        if (mem.startsWith(u8, line, "HRTIMER_MAX_CLOCK_BASES:")) {
+            const val = trimWs(line["HRTIMER_MAX_CLOCK_BASES:".len..]);
+            max_bases = fmt.parseInt(u32, val, 10) catch max_bases;
+            continue;
         }
+        if (mem.startsWith(u8, line, "cpu:")) {
+            clock = null;
+            continue;
+        }
+        if (mem.startsWith(u8, line, "clock ") and mem.endsWith(u8, line, ":")) {
+            clock = fmt.parseInt(u32, line["clock ".len .. line.len - 1], 10) catch null;
+            continue;
+        }
+        if (mem.indexOf(u8, line, "sched_cfs_period_timer") == null) continue;
+
+        info.found = true;
+        info.count += 1;
+        const base_kind: []const u8 = if (clock) |c| blk: {
+            if (c >= max_bases / 2) {
+                soft_count += 1;
+                break :blk "soft";
+            }
+            hard_count += 1;
+            break :blk "hard";
+        } else "unknown";
+
+        const room = info.raw_entries[info.raw_entries_len..];
+        const entry = if (clock) |c|
+            fmt.bufPrint(room, "{s}  [clock {d}: {s} base]\n", .{ line, c, base_kind })
+        else
+            fmt.bufPrint(room, "{s}  [clock base unknown]\n", .{line});
+        if (entry) |e| info.raw_entries_len += e.len else |_| {}
     }
 
-    if (hard_count > 0 and soft_count == 0) info.mode = .hard else if (soft_count > 0) info.mode = .soft;
+    if (soft_count > 0) {
+        info.mode = .soft;
+    } else if (hard_count > 0) {
+        info.mode = .hard;
+    }
     return info;
+}
+
+test "parseTimerList: timer on a hard clock base" {
+    const text =
+        \\Timer List Version: v0.9
+        \\HRTIMER_MAX_CLOCK_BASES: 8
+        \\now at 1234567890 nsecs
+        \\
+        \\cpu: 0
+        \\ clock 0:
+        \\  .base:       0000000000000000
+        \\  .index:      0
+        \\  .resolution: 1 nsecs
+        \\  .get_time:   ktime_get
+        \\  .offset:     0 nsecs
+        \\active timers:
+        \\ #0: <0000000000000000>, tick_nohz_handler, S:01
+        \\ # expires at 1234568000-1234568000 nsecs [in 110 to 110 nsecs]
+        \\ #1: <0000000000000000>, sched_cfs_period_timer, S:01
+        \\ # expires at 1234569000-1234569000 nsecs [in 1110 to 1110 nsecs]
+        \\ clock 4:
+        \\  .base:       0000000000000000
+        \\  .index:      4
+        \\active timers:
+        \\ #0: <0000000000000000>, hrtimer_wakeup, S:01
+        \\
+    ;
+    const info = parseTimerList(text);
+    try std.testing.expect(info.found);
+    try std.testing.expectEqual(@as(u32, 1), info.count);
+    try std.testing.expectEqual(TimerMode.hard, info.mode);
+    try std.testing.expect(mem.indexOf(u8, info.raw_entries[0..info.raw_entries_len], "[clock 0: hard base]") != null);
+}
+
+test "parseTimerList: timer on a soft clock base" {
+    // The S: state field is present here too and must not decide the mode.
+    const text =
+        \\HRTIMER_MAX_CLOCK_BASES: 8
+        \\cpu: 0
+        \\ clock 0:
+        \\active timers:
+        \\ #0: <0000000000000000>, tick_nohz_handler, S:01
+        \\ clock 4:
+        \\active timers:
+        \\ #0: <0000000000000000>, sched_cfs_period_timer, S:01
+        \\cpu: 1
+        \\ clock 0:
+        \\active timers:
+        \\ clock 4:
+        \\active timers:
+        \\ #0: <0000000000000000>, sched_cfs_period_timer, S:01
+        \\
+    ;
+    const info = parseTimerList(text);
+    try std.testing.expect(info.found);
+    try std.testing.expectEqual(@as(u32, 2), info.count);
+    try std.testing.expectEqual(TimerMode.soft, info.mode);
+}
+
+test "parseTimerList: a soft entry on any CPU wins over hard ones" {
+    const text =
+        \\cpu: 0
+        \\ clock 0:
+        \\ #0: <0000000000000000>, sched_cfs_period_timer, S:01
+        \\cpu: 1
+        \\ clock 4:
+        \\ #0: <0000000000000000>, sched_cfs_period_timer, S:01
+        \\
+    ;
+    try std.testing.expectEqual(TimerMode.soft, parseTimerList(text).mode);
+}
+
+test "parseTimerList: no period timer, or no clock section" {
+    const none = parseTimerList("cpu: 0\n clock 0:\n #0: <0>, tick_nohz_handler, S:01\n");
+    try std.testing.expect(!none.found);
+    try std.testing.expectEqual(TimerMode.unknown, none.mode);
+
+    const orphan = parseTimerList(" #0: <0>, sched_cfs_period_timer, S:01\n");
+    try std.testing.expect(orphan.found);
+    try std.testing.expectEqual(TimerMode.unknown, orphan.mode);
+}
+
+test "parseTimerList: honours HRTIMER_MAX_CLOCK_BASES" {
+    const text =
+        \\HRTIMER_MAX_CLOCK_BASES: 4
+        \\cpu: 0
+        \\ clock 2:
+        \\ #0: <0000000000000000>, sched_cfs_period_timer, S:01
+        \\
+    ;
+    try std.testing.expectEqual(TimerMode.soft, parseTimerList(text).mode);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -909,10 +1042,28 @@ fn determinePatchStatus(kernel: *const KernelInfo, timer: *const TimerInfo) Patc
     if (!kernel.cfs_bandwidth_enabled) return .not_applicable;
     if (!timer.found) return .indeterminate;
     return switch (timer.mode) {
-        .hard => .applied,
+        // Without PREEMPT_RT every hrtimer not explicitly marked soft sits on
+        // a hard base, so a hard timer says nothing about the patch there.
+        .hard => if (kernel.is_rt) .applied else .not_observable,
         .soft => .not_applied,
         .unknown => .indeterminate,
     };
+}
+
+test "determinePatchStatus" {
+    const rt = KernelInfo{ .cfs_bandwidth_enabled = true, .is_rt = true };
+    const non_rt = KernelInfo{ .cfs_bandwidth_enabled = true, .is_rt = false };
+    const no_bw = KernelInfo{ .cfs_bandwidth_enabled = false, .is_rt = true };
+    const hard = TimerInfo{ .found = true, .mode = .hard };
+    const soft = TimerInfo{ .found = true, .mode = .soft };
+    const none = TimerInfo{};
+
+    try std.testing.expectEqual(PatchStatus.applied, determinePatchStatus(&rt, &hard));
+    try std.testing.expectEqual(PatchStatus.not_applied, determinePatchStatus(&rt, &soft));
+    try std.testing.expectEqual(PatchStatus.not_observable, determinePatchStatus(&non_rt, &hard));
+    try std.testing.expectEqual(PatchStatus.not_applied, determinePatchStatus(&non_rt, &soft));
+    try std.testing.expectEqual(PatchStatus.indeterminate, determinePatchStatus(&rt, &none));
+    try std.testing.expectEqual(PatchStatus.not_applicable, determinePatchStatus(&no_bw, &hard));
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1389,11 +1540,15 @@ pub fn main(init: std.process.Init) !void {
                 try w.print("  {s}WARNING:{s} PREEMPT_RT + softirq timer = vulnerable to circular deadlock\n", .{ RED, RST });
                 try w.print("  via ep->lock / nl_table_lock when CFS-throttled tasks hold rwlocks.\n", .{});
             } else {
-                try w.print("  On non-RT, softirq timers still fire in hardirq context (no functional impact).\n", .{});
+                try w.print("  Unexpected without PREEMPT_RT: the timer sits on a soft clock base.\n", .{});
             }
         },
         .not_applicable => {
             try w.print("  {s}N/A{s} — CONFIG_CFS_BANDWIDTH not enabled\n", .{ YEL, RST });
+        },
+        .not_observable => {
+            try w.print("  {s}NOT OBSERVABLE{s} — period_timer runs in hardirq context\n", .{ YEL, RST });
+            try w.print("  Without PREEMPT_RT it does so with or without the patch; check on an RT kernel.\n", .{});
         },
         .indeterminate => {
             try w.print("  {s}INDETERMINATE{s} — could not observe sched_cfs_period_timer\n", .{ YEL, RST });
@@ -1415,6 +1570,7 @@ pub fn main(init: std.process.Init) !void {
         .applied => GRN ++ "Applied" ++ RST,
         .not_applied => RED ++ "Not Applied" ++ RST,
         .not_applicable => YEL ++ "N/A" ++ RST,
+        .not_observable => YEL ++ "Not observable (non-RT)" ++ RST,
         .indeterminate => YEL ++ "Indeterminate" ++ RST,
     }});
     try w.print("  Rounds:      {d}/{d} passed\n", .{ pass_count, cfg.rounds });
@@ -1469,6 +1625,7 @@ pub fn main(init: std.process.Init) !void {
                 .applied => "applied",
                 .not_applied => "not_applied",
                 .not_applicable => "not_applicable",
+                .not_observable => "not_observable",
                 .indeterminate => "indeterminate",
             },
             cfg.rounds,

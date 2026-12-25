@@ -1047,7 +1047,9 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
 // ──────────────────────────────────────────────────────────────────────
 
 fn determinePatchStatus(kernel: *const KernelInfo, timer: *const TimerInfo) PatchStatus {
-    if (!kernel.cfs_bandwidth_enabled) return .not_applicable;
+    // The option counts as disabled only when a kernel config was read; main
+    // carries on without one, and the timer then speaks for itself.
+    if (kernel.config_found and !kernel.cfs_bandwidth_enabled) return .not_applicable;
     if (!timer.found) return .indeterminate;
     return switch (timer.mode) {
         // Without PREEMPT_RT every hrtimer not explicitly marked soft sits on
@@ -1061,7 +1063,8 @@ fn determinePatchStatus(kernel: *const KernelInfo, timer: *const TimerInfo) Patc
 test "determinePatchStatus" {
     const rt = KernelInfo{ .cfs_bandwidth_enabled = true, .is_rt = true };
     const non_rt = KernelInfo{ .cfs_bandwidth_enabled = true, .is_rt = false };
-    const no_bw = KernelInfo{ .cfs_bandwidth_enabled = false, .is_rt = true };
+    const no_bw = KernelInfo{ .cfs_bandwidth_enabled = false, .is_rt = true, .config_found = true };
+    const no_config = KernelInfo{ .cfs_bandwidth_enabled = false, .is_rt = true, .config_found = false };
     const hard = TimerInfo{ .found = true, .mode = .hard };
     const soft = TimerInfo{ .found = true, .mode = .soft };
     const none = TimerInfo{};
@@ -1072,6 +1075,10 @@ test "determinePatchStatus" {
     try std.testing.expectEqual(PatchStatus.not_applied, determinePatchStatus(&non_rt, &soft));
     try std.testing.expectEqual(PatchStatus.indeterminate, determinePatchStatus(&rt, &none));
     try std.testing.expectEqual(PatchStatus.not_applicable, determinePatchStatus(&no_bw, &hard));
+    // An unreadable kernel config says nothing about CONFIG_CFS_BANDWIDTH.
+    try std.testing.expectEqual(PatchStatus.applied, determinePatchStatus(&no_config, &hard));
+    try std.testing.expectEqual(PatchStatus.not_applied, determinePatchStatus(&no_config, &soft));
+    try std.testing.expectEqual(PatchStatus.indeterminate, determinePatchStatus(&no_config, &none));
 }
 
 // ──────────────────────────────────────────────────────────────────────

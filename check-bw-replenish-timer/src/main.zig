@@ -1695,7 +1695,10 @@ const stall_indicators = [_][]const u8{
     "blocked for more than",
     // "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
     // Kernel panic - not syncing: hung_task: blocked tasks
-    "hung_task",
+    // (Not "hung_task" alone: the boot echoes a command line with
+    // hung_task_panic= or sysctl.kernel.hung_task_timeout_secs= in it.)
+    "hung_task_timeout_secs\" disables this message",
+    "hung_task: blocked tasks",
     // watchdog: BUG: soft lockup - CPU#2 stuck for 26s! [foo:123]
     "soft lockup",
     // watchdog: Watchdog detected hard LOCKUP on cpu 2
@@ -1760,6 +1763,11 @@ test "isStallIndicator ignores what an ordinary boot prints" {
         "[    1.500000] systemd[1]: Installed transient /etc/machine-id file.",
         "[    2.000000] dracut: Installing kernel modules",
         "[    3.000000] Kernel command line: rcu_nocbs=2-3 rcupdate.rcu_cpu_stall_timeout=60 softlockup_panic=0",
+        // The hung task detector's parameters, as the boot echoes them
+        "[    0.000000] Command line: BOOT_IMAGE=/vmlinuz-6.12.0 root=/dev/sda1 ro hung_task_panic=1 quiet",
+        "[    0.050000] Kernel command line: BOOT_IMAGE=/vmlinuz-6.12.0 root=/dev/sda1 ro hung_task_panic=1 quiet",
+        "[    0.050000] Kernel command line: ro sysctl.kernel.hung_task_timeout_secs=300 sysctl.kernel.hung_task_warnings=-1",
+        "[    0.060000] Unknown kernel command line parameters \"hung_task_foo=1\", will be passed to user space.",
         "[    3.100000] NMI watchdog: Enabled. Permanently consumes one hw-PMU counter.",
         "[    4.000000] systemd[1]: Starting Install ostree deployment...",
         "",

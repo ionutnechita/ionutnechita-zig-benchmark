@@ -732,8 +732,11 @@ fn cleanupTestCgroup(base: []const u8) void {
 //
 // We use three worker roles on the SAME CPU:
 //   - Mutators: rapid epoll_ctl ADD/DEL (takes ep->lock write)
-//   - Waiters:  epoll_wait with timeout (holds ep->lock read during check)
 //   - Writers:  write to pipes to trigger ep_poll_callback (ep->lock read)
+//   - Waiters:  epoll_wait with timeout (holds ep->lock read during check)
+//
+// The roles are handed out in that order by worker index (epollRole), so
+// every round runs the same mix.
 //
 // All workers are in the throttled cgroup, so they get throttled frequently.
 // When a mutator is throttled while the kernel is inside ep_insert/ep_remove
@@ -742,13 +745,48 @@ fn cleanupTestCgroup(base: []const u8) void {
 // scheduled on the pinned CPU -> deadlock.
 // ──────────────────────────────────────────────────────────────────────
 
-fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u32) noreturn {
+const EpollRole = enum { mutator, writer, waiter };
+
+/// The role of the epoll worker with the given index (0 for the first one
+/// started in a round). The roles rotate, so a round with n epoll workers
+/// always has the same mix: the first is a mutator, the second a writer, the
+/// third a waiter, and so on. A mutator comes first because it is the one
+/// that takes ep->lock for writing; a writer second because it is what makes
+/// the lock contended from the wake-up path.
+fn epollRole(index: u32) EpollRole {
+    return switch (index % 3) {
+        0 => .mutator,
+        1 => .writer,
+        else => .waiter,
+    };
+}
+
+test "epollRole gives every round the same mix of roles" {
+    const testing = std.testing;
+
+    try testing.expectEqual(EpollRole.mutator, epollRole(0));
+    try testing.expectEqual(EpollRole.writer, epollRole(1));
+    try testing.expectEqual(EpollRole.waiter, epollRole(2));
+    try testing.expectEqual(EpollRole.mutator, epollRole(3));
+
+    // With n workers the role counts differ by at most one, and no role is
+    // missing once there are three workers.
+    var n: u32 = 1;
+    while (n <= MAX_WORKERS) : (n += 1) {
+        var counts = [_]u32{ 0, 0, 0 };
+        for (0..n) |i| counts[@backingInt(epollRole(@intCast(i)))] += 1;
+        const lo = @min(counts[0], counts[1], counts[2]);
+        const hi = @max(counts[0], counts[1], counts[2]);
+        try testing.expect(hi - lo <= 1);
+        try testing.expect(counts[0] >= 1);
+        if (n >= 2) try testing.expect(counts[1] >= 1);
+        if (n >= 3) try testing.expect(lo >= 1);
+    }
+}
+
+fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u32, role: EpollRole) noreturn {
     setCpuAffinity(cpu);
     _ = linux.unshare(linux.CLONE.NEWCGROUP);
-
-    // Determine role based on PID: mix of mutators, waiters, and writers
-    const pid = linux.getpid();
-    const role = @as(u32, @intCast(@as(u64, @bitCast(@as(i64, pid))) % 3));
 
     // Create per-worker pipe pairs
     const max_fds = @min(num_fds, MAX_FDS_PER_WORKER);
@@ -773,7 +811,7 @@ fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u
     var ev_buf: [64]linux.epoll_event = undefined;
 
     switch (role) {
-        0 => {
+        .mutator => {
             // MUTATOR: rapid ADD/DEL cycles — holds ep->lock WRITE briefly but often
             // Goal: be throttled while inside epoll_ctl (holding ep->lock)
             while (@atomicLoad(u32, &shared.stop, .acquire) == 0) {
@@ -790,7 +828,7 @@ fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u
                 }
             }
         },
-        1 => {
+        .waiter => {
             // WAITER: blocking epoll_wait — holds ep->lock read during entry/exit
             // and keeps the task scheduled on the CPU, competing with ksoftirqd
             for (0..actual) |i| {
@@ -809,7 +847,7 @@ fn workerEpollChurn(shared: *SharedState, shared_epfd: i32, cpu: u32, num_fds: u
                 _ = linux.epoll_ctl(shared_epfd, EPOLL_CTL_DEL, pipe_r[i], null);
             }
         },
-        else => {
+        .writer => {
             // WRITER: write to pipes to trigger ep_poll_callback (ep->lock read)
             for (0..actual) |i| {
                 ev.data.fd = pipe_r[i];
@@ -919,10 +957,12 @@ fn workerForkChurn(shared: *SharedState, cpu: u32) noreturn {
 // ──────────────────────────────────────────────────────────────────────
 
 /// Fork one worker that waits for the go signal and then runs `kind`.
+/// `index` counts the workers of that kind started so far in the round.
 /// Returns the child pid, or null if the worker could not be started or
 /// could not be placed in the test cgroup.
 fn spawnWorker(
     kind: WorkerKind,
+    index: u32,
     cfg: Config,
     cgroup_base: []const u8,
     shared: *SharedState,
@@ -940,7 +980,7 @@ fn spawnWorker(
         _ = linux.read(go_pipe[0], &go_buf, go_buf.len);
         _ = linux.close(go_pipe[0]);
         switch (kind) {
-            .epoll_churn => workerEpollChurn(shared, shared_epfd, cfg.cpu, cfg.fds),
+            .epoll_churn => workerEpollChurn(shared, shared_epfd, cfg.cpu, cfg.fds, epollRole(index)),
             .netlink_churn => workerNetlinkChurn(shared, shared_epfd, cfg.cpu),
             .fork_churn => workerForkChurn(shared, cfg.cpu),
         }
@@ -1005,9 +1045,9 @@ fn runRound(cfg: Config, cgroup_base: []const u8, cg_ver: CgroupVersion, shared:
         .{ .kind = .fork_churn, .count = fork_workers },
     };
     for (plan) |entry| {
-        for (0..entry.count) |_| {
+        for (0..entry.count) |index| {
             if (num_children >= child_pids.len) break;
-            if (spawnWorker(entry.kind, cfg, cgroup_base, shared, shared_epfd, go_pipe)) |child_pid| {
+            if (spawnWorker(entry.kind, @intCast(index), cfg, cgroup_base, shared, shared_epfd, go_pipe)) |child_pid| {
                 child_pids[num_children] = child_pid;
                 num_children += 1;
             }

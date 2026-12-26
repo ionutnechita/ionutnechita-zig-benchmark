@@ -250,9 +250,12 @@ status 2.
 All workers are pinned to `--cpu` and, unless `--skip-cgroup` is given, placed
 in the throttled cgroup. They start together when the parent closes a pipe.
 
-- **epoll workers** share one epoll instance. Depending on its PID each one
-  either adds and removes its pipes in a tight loop, sits in `epoll_wait`, or
-  writes to its pipes to trigger wake-ups.
+- **epoll workers** share one epoll instance and take one of three roles in
+  turn, in the order they are started: the first adds and removes its pipes
+  in a tight loop, the second writes to its pipes to trigger wake-ups, the
+  third sits in `epoll_wait`, the fourth adds and removes again, and so on.
+  Every round therefore runs the same mix; all three roles are present from
+  three epoll workers up (`--workers 6` or more).
 - **netlink workers** create, bind and close netlink sockets of three
   protocols, registering each briefly with the shared epoll instance.
 - **fork workers** fork a child that maps and unmaps a page and exits, and

@@ -1680,10 +1680,10 @@ fn showKthreads(w: anytype, cpu: u32) void {
 
 /// Substrings of the kernel messages that report a stall, a hung task or a
 /// lockup, as printed by v6.12 (kernel/rcu/tree_stall.h and tree_exp.h,
-/// kernel/hung_task.c, kernel/watchdog.c, kernel/locking/lockdep.c,
-/// kernel/sched/rt.c and fair.c). Words such as "RCU" or "stall" alone are
-/// not enough: they also match what every boot prints ("Hierarchical RCU
-/// implementation", "Installed ...").
+/// kernel/hung_task.c, kernel/watchdog.c, kernel/workqueue.c,
+/// kernel/locking/lockdep.c, kernel/sched/rt.c and fair.c). Words such as
+/// "RCU" or "stall" alone are not enough: they also match what every boot
+/// prints ("Hierarchical RCU implementation", "Installed ...").
 const stall_indicators = [_][]const u8{
     // rcu: INFO: rcu_preempt self-detected stall on CPU
     "self-detected stall on CPU",
@@ -1699,6 +1699,8 @@ const stall_indicators = [_][]const u8{
     // hung_task_panic= or sysctl.kernel.hung_task_timeout_secs= in it.)
     "hung_task_timeout_secs\" disables this message",
     "hung_task: blocked tasks",
+    // BUG: workqueue lockup - pool cpus=2 node=0 flags=0x0 nice=0 stuck for 31s!
+    "BUG: workqueue lockup",
     // watchdog: BUG: soft lockup - CPU#2 stuck for 26s! [foo:123]
     "soft lockup",
     // watchdog: Watchdog detected hard LOCKUP on cpu 2
@@ -1735,6 +1737,7 @@ test "isStallIndicator matches the kernel's stall and hung task reports" {
         "[ 1234.567890] Kernel panic - not syncing: hung_task: blocked tasks",
         "[ 1234.567890] watchdog: BUG: soft lockup - CPU#2 stuck for 26s! [ktimers/2:35]",
         "[ 1234.567890] watchdog: Watchdog detected hard LOCKUP on cpu 2",
+        "[ 1234.567890] BUG: workqueue lockup - pool cpus=2 node=0 flags=0x0 nice=0 stuck for 31s!",
         "[ 1234.567890] WARNING: possible circular locking dependency detected",
         "[ 1234.567890]  *** DEADLOCK ***",
         "[ 1234.567890] sched: RT throttling activated",

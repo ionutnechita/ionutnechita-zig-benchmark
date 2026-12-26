@@ -45,7 +45,7 @@ Requires Zig 0.17.1 or newer in the 0.17 series, on Linux.
 cd check-bw-replenish-timer
 zig build            # zig-out/bin/check-bw-replenish-timer       (Debug)
                      # zig-out/bin/check-bw-replenish-timer-fast  (ReleaseFast)
-zig build test       # unit tests (timer_list parser, patch status, round results, cgroup setup errors, JSON escaping)
+zig build test       # unit tests (timer_list parser, patch status, round results, worker roles, cgroup setup and cleanup, kernel log patterns, JSON escaping)
 zig build run -- --help
 ```
 
@@ -87,6 +87,11 @@ sudo ./zig-out/bin/check-bw-replenish-timer-fast --json 2>report.txt | jq .patch
 Ctrl-C or `SIGTERM` stops the workers, removes the test cgroup and prints the
 summary for the rounds that ran. Workers are also killed by the kernel if the
 main process dies.
+
+The test cgroup is removed after every round. The kernel refuses that while a
+task is still exiting inside it, so the removal is retried for up to a second;
+if the cgroup is still there at the end of the run, a warning names the path
+that was left behind.
 
 **This is a stress test.** With the default settings it keeps one CPU busy for
 five minutes, and on an affected PREEMPT_RT kernel it is meant to hang tasks on

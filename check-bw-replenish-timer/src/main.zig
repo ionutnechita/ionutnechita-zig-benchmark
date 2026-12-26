@@ -715,10 +715,126 @@ fn readThrottleStats(base: []const u8, ver: CgroupVersion) ThrottleStats {
     return r;
 }
 
-fn cleanupTestCgroup(base: []const u8) void {
+/// How long to keep trying to remove the test cgroup: the kernel refuses
+/// with EBUSY while a task is still in it, and a killed worker (or the last
+/// child of a fork worker) can take a moment to finish exiting.
+const CLEANUP_ATTEMPTS = 20;
+const CLEANUP_PAUSE_NS = 50_000_000;
+
+/// Call `ctx.remove()` until it succeeds, at most `max_attempts` times,
+/// with a `ctx.pause()` after each attempt that failed because the directory
+/// is still in use. Any other failure is returned at once, as is the last
+/// "in use" one. A directory that is already gone counts as removed.
+fn removeWithRetry(ctx: anytype, max_attempts: u32) anyerror!void {
+    var attempt: u32 = 1;
+    while (true) : (attempt += 1) {
+        if (ctx.remove()) |_| {
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound => return,
+            error.FileBusy, error.DirNotEmpty => {
+                if (attempt >= max_attempts) return err;
+                ctx.pause();
+            },
+            else => return err,
+        }
+    }
+}
+
+test "removeWithRetry retries only while the directory is busy, and not forever" {
+    const testing = std.testing;
+
+    const Fake = struct {
+        /// The first `failures` calls of remove() fail with `err`.
+        failures: u32,
+        err: anyerror = error.FileBusy,
+        calls: u32 = 0,
+        pauses: u32 = 0,
+
+        fn remove(self: *@This()) anyerror!void {
+            self.calls += 1;
+            if (self.calls <= self.failures) return self.err;
+        }
+        fn pause(self: *@This()) void {
+            self.pauses += 1;
+        }
+    };
+
+    // Removed at the first attempt: no pause.
+    var ok = Fake{ .failures = 0 };
+    try removeWithRetry(&ok, 5);
+    try testing.expectEqual(@as(u32, 1), ok.calls);
+    try testing.expectEqual(@as(u32, 0), ok.pauses);
+
+    // Busy twice (a worker still exiting), then removed.
+    var busy = Fake{ .failures = 2 };
+    try removeWithRetry(&busy, 5);
+    try testing.expectEqual(@as(u32, 3), busy.calls);
+    try testing.expectEqual(@as(u32, 2), busy.pauses);
+
+    // Removed at the very last attempt.
+    var last = Fake{ .failures = 4 };
+    try removeWithRetry(&last, 5);
+    try testing.expectEqual(@as(u32, 5), last.calls);
+
+    // Still busy after the last attempt: give up and say why, without a
+    // pause after the final attempt.
+    var stuck = Fake{ .failures = 1000 };
+    try testing.expectError(error.FileBusy, removeWithRetry(&stuck, 5));
+    try testing.expectEqual(@as(u32, 5), stuck.calls);
+    try testing.expectEqual(@as(u32, 4), stuck.pauses);
+
+    var not_empty = Fake{ .failures = 1000, .err = error.DirNotEmpty };
+    try testing.expectError(error.DirNotEmpty, removeWithRetry(&not_empty, 3));
+    try testing.expectEqual(@as(u32, 3), not_empty.calls);
+
+    // Waiting does not help against a permission error.
+    var denied = Fake{ .failures = 1000, .err = error.AccessDenied };
+    try testing.expectError(error.AccessDenied, removeWithRetry(&denied, 5));
+    try testing.expectEqual(@as(u32, 1), denied.calls);
+    try testing.expectEqual(@as(u32, 0), denied.pauses);
+
+    // Already gone is as good as removed.
+    var gone = Fake{ .failures = 1, .err = error.FileNotFound };
+    try removeWithRetry(&gone, 5);
+    try testing.expectEqual(@as(u32, 1), gone.calls);
+}
+
+const CgroupRemover = struct {
+    path: []const u8,
+
+    fn remove(self: *const CgroupRemover) anyerror!void {
+        return Io.Dir.deleteDirAbsolute(g_io, self.path);
+    }
+    fn pause(_: *const CgroupRemover) void {
+        var ts = linux.timespec{ .sec = 0, .nsec = CLEANUP_PAUSE_NS };
+        _ = linux.nanosleep(&ts, null);
+    }
+};
+
+/// Remove the test cgroup, waiting briefly for tasks that are still on
+/// their way out of it. Fails if it is still there afterwards.
+fn cleanupTestCgroup(base: []const u8) anyerror!void {
     var d_buf: [512]u8 = undefined;
-    const d = buildPath(&d_buf, &.{ base, TEST_CGROUP }) catch return;
-    Io.Dir.deleteDirAbsolute(g_io, d) catch {};
+    const d = try buildPath(&d_buf, &.{ base, TEST_CGROUP });
+    const remover = CgroupRemover{ .path = d };
+    return removeWithRetry(&remover, CLEANUP_ATTEMPTS);
+}
+
+test "cleanupTestCgroup removes the directory and accepts that it is gone" {
+    g_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(g_io, TEST_CGROUP, .default_dir);
+
+    var base_buf: [512]u8 = undefined;
+    const base_len = try tmp.dir.realPath(g_io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    try cleanupTestCgroup(base);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(g_io, TEST_CGROUP, .{}));
+    // A second removal finds nothing to do.
+    try cleanupTestCgroup(base);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1777,10 +1893,12 @@ pub fn main(init: std.process.Init) !void {
 
         try w.flush();
 
-        // Cleanup cgroup between rounds
+        // Cleanup cgroup between rounds. If it cannot be removed yet, the
+        // next round reuses it and the removal is tried again at the end.
         if (!cfg.skip_cgroup) {
-            cleanupTestCgroup(base_path);
-            @atomicStore(u32, &g_cgroup_active, 0, .release);
+            if (cleanupTestCgroup(base_path)) |_| {
+                @atomicStore(u32, &g_cgroup_active, 0, .release);
+            } else |_| {}
         }
 
         // Brief pause between rounds
@@ -1796,10 +1914,16 @@ pub fn main(init: std.process.Init) !void {
         try w.flush();
     }
 
-    // Final cgroup cleanup if interrupted mid-round
+    // Final cgroup cleanup, if the cleanup after the last round did not
+    // manage to remove it
     if (@atomicLoad(u32, &g_cgroup_active, .acquire) != 0 and !cfg.skip_cgroup) {
-        cleanupTestCgroup(base_path);
-        @atomicStore(u32, &g_cgroup_active, 0, .release);
+        if (cleanupTestCgroup(base_path)) |_| {
+            @atomicStore(u32, &g_cgroup_active, 0, .release);
+        } else |err| {
+            try w.print("\n  {s}WARNING: could not remove the test cgroup {s}/{s}: {s}{s}\n", .{ YEL, base_path, TEST_CGROUP, @errorName(err), RST });
+            try w.print("  Remove it with rmdir once the tasks listed in its cgroup.procs are gone.\n", .{});
+            try w.flush();
+        }
     }
 
     try w.print("  {s}-------+---------+-----------+---------+-----------+--------------+--------{s}\n", .{ B, RST });

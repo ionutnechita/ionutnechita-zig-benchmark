@@ -1717,8 +1717,24 @@ const stall_indicators = [_][]const u8{
     "cfs_bandwidth",
 };
 
+/// How the boot echoes the kernel command line into the log (arch/x86
+/// setup.c, init/main.c). Such a line names whatever parameters were given,
+/// "sysctl.kernel.sched_cfs_bandwidth_slice_us=" for one, and reports
+/// nothing.
+const command_line_echoes = [_][]const u8{
+    // Command line: BOOT_IMAGE=/vmlinuz-6.12.0 root=/dev/sda1 ro quiet
+    "Command line: ",
+    // Kernel command line: BOOT_IMAGE=/vmlinuz-6.12.0 root=/dev/sda1 ro quiet
+    "Kernel command line: ",
+    // Unknown kernel command line parameters "foo=1", will be passed to user space.
+    "Unknown kernel command line parameters ",
+};
+
 /// Whether a kernel log line reports a stall, a hung task or a lockup.
 fn isStallIndicator(line: []const u8) bool {
+    for (command_line_echoes) |echo| {
+        if (mem.indexOf(u8, line, echo) != null) return false;
+    }
     for (stall_indicators) |pattern| {
         if (mem.indexOf(u8, line, pattern) != null) return true;
     }
@@ -1771,6 +1787,13 @@ test "isStallIndicator ignores what an ordinary boot prints" {
         "[    0.050000] Kernel command line: BOOT_IMAGE=/vmlinuz-6.12.0 root=/dev/sda1 ro hung_task_panic=1 quiet",
         "[    0.050000] Kernel command line: ro sysctl.kernel.hung_task_timeout_secs=300 sysctl.kernel.hung_task_warnings=-1",
         "[    0.060000] Unknown kernel command line parameters \"hung_task_foo=1\", will be passed to user space.",
+        // The CFS bandwidth slice set at boot, and the same as a parameter
+        // the kernel does not know
+        "[    0.050000] Kernel command line: ro sysctl.kernel.sched_cfs_bandwidth_slice_us=3000 quiet",
+        "<6>[    0.000000] Command line: BOOT_IMAGE=/vmlinuz-6.12.0 ro sysctl.kernel.sched_cfs_bandwidth_slice_us=3000",
+        "[    0.060000] Unknown kernel command line parameters \"cfs_bandwidth=1\", will be passed to user space.",
+        // Without time stamps (printk.time=0)
+        "<5>Kernel command line: ro sysctl.kernel.sched_cfs_bandwidth_slice_us=3000 quiet",
         "[    3.100000] NMI watchdog: Enabled. Permanently consumes one hw-PMU counter.",
         "[    4.000000] systemd[1]: Starting Install ostree deployment...",
         "",

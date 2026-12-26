@@ -1418,6 +1418,100 @@ fn showKthreads(w: anytype, cpu: u32) void {
 // dmesg scan for stall/deadlock indicators
 // ──────────────────────────────────────────────────────────────────────
 
+/// Substrings of the kernel messages that report a stall, a hung task or a
+/// lockup, as printed by v6.12 (kernel/rcu/tree_stall.h and tree_exp.h,
+/// kernel/hung_task.c, kernel/watchdog.c, kernel/locking/lockdep.c,
+/// kernel/sched/rt.c and fair.c). Words such as "RCU" or "stall" alone are
+/// not enough: they also match what every boot prints ("Hierarchical RCU
+/// implementation", "Installed ...").
+const stall_indicators = [_][]const u8{
+    // rcu: INFO: rcu_preempt self-detected stall on CPU
+    "self-detected stall on CPU",
+    // rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:
+    "detected stalls on CPUs/tasks",
+    // rcu: INFO: rcu_preempt detected expedited stalls on CPUs/tasks: {
+    "detected expedited stalls",
+    // INFO: task foo:123 blocked for more than 120 seconds.
+    "blocked for more than",
+    // "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+    // Kernel panic - not syncing: hung_task: blocked tasks
+    "hung_task",
+    // watchdog: BUG: soft lockup - CPU#2 stuck for 26s! [foo:123]
+    "soft lockup",
+    // watchdog: Watchdog detected hard LOCKUP on cpu 2
+    "hard LOCKUP",
+    // WARNING: possible circular locking dependency detected
+    "possible circular locking dependency",
+    //  *** DEADLOCK ***
+    "*** DEADLOCK ***",
+    // sched: RT throttling activated
+    "RT throttling activated",
+    // cfs_period_timer[cpu2]: period too short, scaling up (...), and the
+    // timer function or the bandwidth code in a backtrace
+    "cfs_period_timer",
+    "cfs_bandwidth",
+};
+
+/// Whether a kernel log line reports a stall, a hung task or a lockup.
+fn isStallIndicator(line: []const u8) bool {
+    for (stall_indicators) |pattern| {
+        if (mem.indexOf(u8, line, pattern) != null) return true;
+    }
+    return false;
+}
+
+test "isStallIndicator matches the kernel's stall and hung task reports" {
+    const reports = [_][]const u8{
+        "[ 1234.567890] rcu: INFO: rcu_preempt self-detected stall on CPU",
+        "[ 1234.567890] rcu: INFO: rcu_sched self-detected stall on CPU",
+        "[ 1234.567890] rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:",
+        "[ 1234.567890] rcu: INFO: rcu_preempt detected expedited stalls on CPUs/tasks: { 2-...D } 21003 jiffies s: 293 root: 0x4/.",
+        "[ 1234.567890] INFO: rcu_sched self-detected stall on CPU { 2}  (t=60000 jiffies g=1234 c=1233 q=56)",
+        "[ 1234.567890] INFO: task epoll_churn:4242 blocked for more than 120 seconds.",
+        "[ 1234.567890] \"echo 0 > /proc/sys/kernel/hung_task_timeout_secs\" disables this message.",
+        "[ 1234.567890] Kernel panic - not syncing: hung_task: blocked tasks",
+        "[ 1234.567890] watchdog: BUG: soft lockup - CPU#2 stuck for 26s! [ktimers/2:35]",
+        "[ 1234.567890] watchdog: Watchdog detected hard LOCKUP on cpu 2",
+        "[ 1234.567890] WARNING: possible circular locking dependency detected",
+        "[ 1234.567890]  *** DEADLOCK ***",
+        "[ 1234.567890] sched: RT throttling activated",
+        "[ 1234.567890] cfs_period_timer[cpu2]: period too short, scaling up (new cfs_period_us = 2000, cfs_quota_us = 400)",
+        "[ 1234.567890]  sched_cfs_period_timer+0x8f/0x250",
+        "[ 1234.567890]  ? __pfx_sched_cfs_period_timer+0x10/0x10",
+    };
+    for (reports) |line| {
+        std.testing.expect(isStallIndicator(line)) catch |err| {
+            std.debug.print("not matched: {s}\n", .{line});
+            return err;
+        };
+    }
+}
+
+test "isStallIndicator ignores what an ordinary boot prints" {
+    const noise = [_][]const u8{
+        "[    0.000000] rcu: Hierarchical RCU implementation.",
+        "[    0.000000] rcu: Preemptible hierarchical RCU implementation.",
+        "[    0.000000] rcu: \tRCU restricting CPUs from NR_CPUS=8192 to nr_cpu_ids=6.",
+        "[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.",
+        "[    0.000000] \tTrampoline variant of Tasks RCU enabled.",
+        "[    0.004000] rcu: Hierarchical SRCU implementation.",
+        "[    0.120000] smp: Bringing up secondary CPUs ...",
+        "[    0.130000] rcu: \tOffload RCU callbacks from CPUs: 2-3.",
+        "[    1.500000] systemd[1]: Installed transient /etc/machine-id file.",
+        "[    2.000000] dracut: Installing kernel modules",
+        "[    3.000000] Kernel command line: rcu_nocbs=2-3 rcupdate.rcu_cpu_stall_timeout=60 softlockup_panic=0",
+        "[    3.100000] NMI watchdog: Enabled. Permanently consumes one hw-PMU counter.",
+        "[    4.000000] systemd[1]: Starting Install ostree deployment...",
+        "",
+    };
+    for (noise) |line| {
+        std.testing.expect(!isStallIndicator(line)) catch |err| {
+            std.debug.print("matched: {s}\n", .{line});
+            return err;
+        };
+    }
+}
+
 fn scanDmesg(w: anytype) void {
     // Use syslog(3, buf, len) syscall to read kernel ring buffer
     var dmesg_buf: [64 * 1024]u8 = undefined;
@@ -1427,25 +1521,16 @@ fn scanDmesg(w: anytype) void {
     if (n == 0) return;
 
     const data = dmesg_buf[0..n];
-    const patterns = [_][]const u8{
-        "rcu_sched",             "rcu_preempt", "RCU",        "stall",       "hung_task",
-        "blocked for more than", "deadlock",    "softlockup", "hard LOCKUP", "sched_cfs_period_timer",
-        "cfs_bandwidth",
-    };
 
     var found_any = false;
     var lines = mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
-        for (patterns) |pat| {
-            if (mem.indexOf(u8, line, pat) != null) {
-                if (!found_any) {
-                    w.print("\n{s}{s}=== dmesg (stall/deadlock indicators) ==={s}\n", .{ B, CYN, RST }) catch return;
-                    found_any = true;
-                }
-                w.print("  {s}{s}{s}\n", .{ DIM, line, RST }) catch return;
-                break; // only print line once even if multiple patterns match
-            }
+        if (!isStallIndicator(line)) continue;
+        if (!found_any) {
+            w.print("\n{s}{s}=== dmesg (stall/deadlock indicators) ==={s}\n", .{ B, CYN, RST }) catch return;
+            found_any = true;
         }
+        w.print("  {s}{s}{s}\n", .{ DIM, line, RST }) catch return;
     }
     if (!found_any) {
         w.print("\n  {s}dmesg: no stall/deadlock indicators found{s}\n", .{ DIM, RST }) catch {};

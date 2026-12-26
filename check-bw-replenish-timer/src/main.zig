@@ -128,6 +128,150 @@ test "classifyRound" {
     try testing.expectEqual(RoundOutcome.no_workers, classifyRound(&.{ .started_workers = 0, .interrupted = true }));
 }
 
+/// What the rounds of a run add up to.
+///
+/// Only rounds that ran to the end count in the sums and in the rates: a
+/// round that a signal cut short is counted in `interrupted_rounds` and
+/// nowhere else, so that the operations, the rates and the throttling
+/// figures all describe the same rounds.
+const RunTotals = struct {
+    /// Rounds that were started, whatever became of them.
+    started: u32 = 0,
+    passed: u32 = 0,
+    failed: u32 = 0,
+    errors: u32 = 0,
+    interrupted_rounds: u32 = 0,
+    total_ops: u64 = 0,
+    min_ops_s: u64 = std.math.maxInt(u64),
+    max_ops_s: u64 = 0,
+    sum_ops_s: u64 = 0,
+    throttled_periods: u64 = 0,
+    throttled_time: u64 = 0,
+
+    const Added = struct { outcome: RoundOutcome, ops_s: u64 };
+
+    /// Count one round. Returns how it was counted and its rate, for the
+    /// table row of the round.
+    fn add(self: *RunTotals, result: *const RoundResult) Added {
+        // Widen before scaling: ops * 1e9 overflows u64 on long rounds.
+        const ops_s: u64 = if (result.wall_time_ns > 0)
+            @intCast(@min(
+                @as(u128, result.total_ops) * 1_000_000_000 / result.wall_time_ns,
+                std.math.maxInt(u64),
+            ))
+        else
+            0;
+        const outcome = classifyRound(result);
+
+        self.started += 1;
+        switch (outcome) {
+            .stall => self.failed += 1,
+            .no_workers => self.errors += 1,
+            .interrupted => self.interrupted_rounds += 1,
+            .pass => self.passed += 1,
+        }
+        if (outcome != .interrupted) {
+            self.total_ops += result.total_ops;
+            self.throttled_periods += result.nr_throttled;
+            self.throttled_time += result.throttled_time;
+            if (ops_s < self.min_ops_s) self.min_ops_s = ops_s;
+            if (ops_s > self.max_ops_s) self.max_ops_s = ops_s;
+            self.sum_ops_s += ops_s;
+        }
+        return .{ .outcome = outcome, .ops_s = ops_s };
+    }
+
+    /// Rounds that ran to the end.
+    fn completed(self: *const RunTotals) u32 {
+        return self.passed + self.failed + self.errors;
+    }
+
+    fn minOps(self: *const RunTotals) u64 {
+        return if (self.completed() > 0) self.min_ops_s else 0;
+    }
+
+    fn avgOps(self: *const RunTotals) u64 {
+        const n = self.completed();
+        return if (n > 0) self.sum_ops_s / n else 0;
+    }
+
+    /// Whether a signal cut the run short: a round was interrupted, or not
+    /// all of the `rounds` asked for were started. A signal that arrives
+    /// when the last round has already run to the end changes nothing, and
+    /// the run is then judged by its rounds alone.
+    fn cutShort(self: *const RunTotals, rounds: u32) bool {
+        return self.interrupted_rounds > 0 or self.started < rounds;
+    }
+};
+
+test "RunTotals counts an interrupted round only as interrupted" {
+    const testing = std.testing;
+    const second = 1_000_000_000;
+
+    var t = RunTotals{};
+    try testing.expectEqual(@as(u64, 0), t.minOps());
+    try testing.expectEqual(@as(u64, 0), t.avgOps());
+
+    const first = t.add(&.{ .started_workers = 4, .total_ops = 3000, .wall_time_ns = 2 * second, .nr_throttled = 5, .throttled_time = 70 });
+    try testing.expectEqual(RoundOutcome.pass, first.outcome);
+    try testing.expectEqual(@as(u64, 1500), first.ops_s);
+
+    // Cut short after half a second: the row shows its rate, the totals
+    // leave it out.
+    const cut = t.add(&.{ .started_workers = 4, .total_ops = 100, .wall_time_ns = second / 2, .nr_throttled = 1, .throttled_time = 9, .interrupted = true });
+    try testing.expectEqual(RoundOutcome.interrupted, cut.outcome);
+    try testing.expectEqual(@as(u64, 200), cut.ops_s);
+
+    try testing.expectEqual(@as(u32, 2), t.started);
+    try testing.expectEqual(@as(u32, 1), t.passed);
+    try testing.expectEqual(@as(u32, 1), t.interrupted_rounds);
+    try testing.expectEqual(@as(u32, 1), t.completed());
+    try testing.expectEqual(@as(u64, 3000), t.total_ops);
+    try testing.expectEqual(@as(u64, 5), t.throttled_periods);
+    try testing.expectEqual(@as(u64, 70), t.throttled_time);
+    try testing.expectEqual(@as(u64, 1500), t.minOps());
+    try testing.expectEqual(@as(u64, 1500), t.avgOps());
+    try testing.expectEqual(@as(u64, 1500), t.max_ops_s);
+
+    // A stalled round and one without workers ran to their end: they count.
+    _ = t.add(&.{ .started_workers = 4, .total_ops = 500, .wall_time_ns = second, .deadlocked = true });
+    _ = t.add(&.{ .started_workers = 0, .wall_time_ns = second });
+    try testing.expectEqual(@as(u32, 1), t.failed);
+    try testing.expectEqual(@as(u32, 1), t.errors);
+    try testing.expectEqual(@as(u32, 3), t.completed());
+    try testing.expectEqual(@as(u64, 3500), t.total_ops);
+    try testing.expectEqual(@as(u64, 0), t.minOps());
+    try testing.expectEqual(@as(u64, 666), t.avgOps());
+}
+
+test "RunTotals.cutShort: a signal after the last round changes nothing" {
+    const testing = std.testing;
+    const pass = RoundResult{ .started_workers = 4, .total_ops = 10, .wall_time_ns = 1 };
+    const cut = RoundResult{ .started_workers = 4, .total_ops = 10, .wall_time_ns = 1, .interrupted = true };
+
+    // Both rounds ran to the end: whether a signal arrived afterwards does
+    // not matter.
+    var all = RunTotals{};
+    _ = all.add(&pass);
+    _ = all.add(&pass);
+    try testing.expect(!all.cutShort(2));
+
+    // Signal during the second round.
+    var during = RunTotals{};
+    _ = during.add(&pass);
+    _ = during.add(&cut);
+    try testing.expect(during.cutShort(2));
+
+    // Signal in the pause after the first round: the second never started.
+    var between = RunTotals{};
+    _ = between.add(&pass);
+    try testing.expect(between.cutShort(2));
+
+    // Signal before the first round.
+    const none = RunTotals{};
+    try testing.expect(none.cutShort(1));
+}
+
 const SockaddrNl = extern struct {
     family: u16 = AF_NETLINK,
     pad: u16 = 0,
@@ -1790,17 +1934,8 @@ pub fn main(init: std.process.Init) !void {
     try w.print("  {s}-------+---------+-----------+---------+-----------+--------------+--------{s}\n", .{ B, RST });
     try w.flush();
 
-    var pass_count: u32 = 0;
-    var fail_count: u32 = 0;
-    var error_count: u32 = 0;
-    var interrupted_count: u32 = 0;
-    var total_ops: u64 = 0;
+    var totals = RunTotals{};
     var live_timer_mode: TimerMode = .unknown;
-    var min_ops_s: u64 = std.math.maxInt(u64);
-    var max_ops_s: u64 = 0;
-    var sum_ops_s: u64 = 0;
-    var total_throttled: u64 = 0;
-    var total_throttled_time: u64 = 0;
 
     for (0..cfg.rounds) |round| {
         if (@atomicLoad(u32, &g_interrupted, .acquire) != 0) break;
@@ -1818,27 +1953,12 @@ pub fn main(init: std.process.Init) !void {
 
         const result = runRound(cfg, base_path, cgroup.version, shared);
 
-        total_ops += result.total_ops;
-        total_throttled += result.nr_throttled;
-        total_throttled_time += result.throttled_time;
-        // Widen before scaling: ops * 1e9 overflows u64 on long rounds.
-        const ops_s: u64 = if (result.wall_time_ns > 0)
-            @intCast(@min(
-                @as(u128, result.total_ops) * 1_000_000_000 / result.wall_time_ns,
-                std.math.maxInt(u64),
-            ))
-        else
-            0;
-        const outcome = classifyRound(&result);
+        // A round cut short by a signal gets its row in the table, but
+        // stays out of the totals of the completed rounds.
+        const added = totals.add(&result);
+        const outcome = added.outcome;
+        const ops_s = added.ops_s;
         const no_workers = outcome == .no_workers;
-
-        // The rate of a round cut short by a signal stays out of the
-        // min/avg/max of the completed rounds.
-        if (outcome != .interrupted) {
-            if (ops_s < min_ops_s) min_ops_s = ops_s;
-            if (ops_s > max_ops_s) max_ops_s = ops_s;
-            sum_ops_s += ops_s;
-        }
 
         const res_str = switch (outcome) {
             .stall => RED ++ B ++ "STALL!" ++ RST,
@@ -1846,13 +1966,6 @@ pub fn main(init: std.process.Init) !void {
             .interrupted => YEL ++ "INTR" ++ RST,
             .pass => GRN ++ "PASS" ++ RST,
         };
-
-        switch (outcome) {
-            .stall => fail_count += 1,
-            .no_workers => error_count += 1,
-            .interrupted => interrupted_count += 1,
-            .pass => pass_count += 1,
-        }
 
         // Capture timer mode from any round that observed it
         if (result.timer_mode != .unknown) live_timer_mode = result.timer_mode;
@@ -1908,7 +2021,12 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const interrupted = @atomicLoad(u32, &g_interrupted, .acquire) != 0;
+    // A signal that arrived after the last round had run to the end did not
+    // interrupt anything: the run is then reported, and exits, by its rounds.
+    const interrupted = totals.cutShort(cfg.rounds);
+    const pass_count = totals.passed;
+    const fail_count = totals.failed;
+    const error_count = totals.errors;
     if (interrupted) {
         try w.print("\n  {s}Interrupted by signal — cleaning up...{s}\n", .{ YEL, RST });
         try w.flush();
@@ -2014,19 +2132,22 @@ pub fn main(init: std.process.Init) !void {
         .not_observable => YEL ++ "Not observable (non-RT)" ++ RST,
         .indeterminate => YEL ++ "Indeterminate" ++ RST,
     }});
-    if (interrupted_count > 0) {
-        try w.print("  Rounds:      {d}/{d} passed, {d} interrupted\n", .{ pass_count, cfg.rounds, interrupted_count });
+    if (totals.interrupted_rounds > 0) {
+        try w.print("  Rounds:      {d}/{d} passed, {d} interrupted\n", .{ pass_count, cfg.rounds, totals.interrupted_rounds });
     } else {
         try w.print("  Rounds:      {d}/{d} passed\n", .{ pass_count, cfg.rounds });
     }
-    try w.print("  Total ops:   {d}\n", .{total_ops});
 
-    const completed_rounds = pass_count + fail_count + error_count;
+    // The figures below are those of the rounds that ran to the end.
+    const completed_rounds = totals.completed();
+    if (totals.interrupted_rounds > 0) {
+        try w.print("  Total ops:   {d} (completed rounds only)\n", .{totals.total_ops});
+    } else {
+        try w.print("  Total ops:   {d}\n", .{totals.total_ops});
+    }
     if (completed_rounds > 0) {
-        const avg_ops_s = sum_ops_s / @as(u64, completed_rounds);
-        if (min_ops_s == std.math.maxInt(u64)) min_ops_s = 0;
-        try w.print("  Ops/s:       min={d}  avg={d}  max={d}\n", .{ min_ops_s, avg_ops_s, max_ops_s });
-        try w.print("  Throttled:   {d} periods, {d} {s} total\n", .{ total_throttled, total_throttled_time, time_unit });
+        try w.print("  Ops/s:       min={d}  avg={d}  max={d}\n", .{ totals.minOps(), totals.avgOps(), totals.max_ops_s });
+        try w.print("  Throttled:   {d} periods, {d} {s} total\n", .{ totals.throttled_periods, totals.throttled_time, time_unit });
     }
 
     if (fail_count > 0) {
@@ -2053,13 +2174,9 @@ pub fn main(init: std.process.Init) !void {
         var json_writer = Io.File.stdout().writer(g_io, &json_buf);
         const jw = &json_writer.interface;
 
-        const completed_r = pass_count + fail_count + error_count;
-        const avg = if (completed_r > 0) sum_ops_s / @as(u64, completed_r) else 0;
-        const min_v = if (min_ops_s == std.math.maxInt(u64)) @as(u64, 0) else min_ops_s;
-
         jw.writeAll("{\"kernel\":") catch {};
         writeJsonString(jw, ver_line) catch {};
-        jw.print(",\"rt\":{s},\"cgroup\":\"{s}\",\"timer\":\"{s}\",\"patch\":\"{s}\",\"rounds\":{d},\"passed\":{d},\"failed\":{d},\"errors\":{d},\"interrupted\":{s},\"total_ops\":{d},\"ops_per_sec\":{{\"min\":{d},\"avg\":{d},\"max\":{d}}},\"throttled_periods\":{d},\"throttled_time\":{d},\"throttled_time_unit\":\"{s}\"}}\n", .{
+        jw.print(",\"rt\":{s},\"cgroup\":\"{s}\",\"timer\":\"{s}\",\"patch\":\"{s}\",\"rounds\":{d},\"passed\":{d},\"failed\":{d},\"errors\":{d},\"interrupted\":{s},\"interrupted_rounds\":{d},\"total_ops\":{d},\"ops_per_sec\":{{\"min\":{d},\"avg\":{d},\"max\":{d}}},\"throttled_periods\":{d},\"throttled_time\":{d},\"throttled_time_unit\":\"{s}\"}}\n", .{
             if (kernel.is_rt) "true" else "false",
             cg_ver_str,
             switch (timer.mode) {
@@ -2079,12 +2196,13 @@ pub fn main(init: std.process.Init) !void {
             fail_count,
             error_count,
             if (interrupted) "true" else "false",
-            total_ops,
-            min_v,
-            avg,
-            max_ops_s,
-            total_throttled,
-            total_throttled_time,
+            totals.interrupted_rounds,
+            totals.total_ops,
+            totals.minOps(),
+            totals.avgOps(),
+            totals.max_ops_s,
+            totals.throttled_periods,
+            totals.throttled_time,
             time_unit,
         }) catch {};
         jw.flush() catch {};

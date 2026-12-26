@@ -197,7 +197,7 @@ round runs.
 | `PASS` | The operation counter kept moving until the end of the round. |
 | `STALL!` | The counter did not move for three consecutive samples (6 seconds). |
 | `ERROR` | No worker could be started or placed in the test cgroup; nothing was tested. |
-| `INTR` | `SIGINT` or `SIGTERM` ended the round before its run time was over. It counts as neither passed nor failed. |
+| `INTR` | `SIGINT` or `SIGTERM` ended the round before its run time was over. It counts as neither passed nor failed, and its row is all that is reported of it: the totals of the summary (operations, rates, throttling) are those of the rounds that ran to the end. |
 
 ### Exit status
 
@@ -206,7 +206,7 @@ round runs.
 | 0 | All rounds ran and none stalled. This says nothing about the patch status; read that from the report or the `patch` JSON field. |
 | 1 | At least one round stalled. |
 | 2 | The test could not run: invalid arguments, no such CPU, cgroup setup failed (not root, or `--quota`/`--period` values the kernel rejects), `CONFIG_CFS_BANDWIDTH` not set, or a round that could not start any worker. |
-| 130 | Interrupted by `SIGINT` or `SIGTERM` with no stall seen up to then. |
+| 130 | Interrupted by `SIGINT` or `SIGTERM` with no stall seen up to then: a round was cut short, or not all rounds were started. A signal that arrives when the last round has already run to its end interrupts nothing, and the status is that of the rounds (0, 1 or 2). |
 
 ### JSON output
 
@@ -226,6 +226,7 @@ status 2.
   "failed": 0,
   "errors": 0,
   "interrupted": false,
+  "interrupted_rounds": 0,
   "total_ops": 3110280,
   "ops_per_sec": { "min": 1555075, "avg": 1555075, "max": 1555075 },
   "throttled_periods": 0,
@@ -243,11 +244,12 @@ status 2.
 | `patch` | string | `applied` (RT kernel, hard timer), `not_applied` (soft timer), `not_observable` (non-RT kernel, hard timer), `not_applicable` (no `CONFIG_CFS_BANDWIDTH`), `indeterminate` (timer not seen). |
 | `rounds` | number | Rounds requested. |
 | `passed`, `failed`, `errors` | number | Rounds per result; `failed` counts stalls. A round cut short by a signal is in none of the three. |
-| `interrupted` | boolean | The run was cut short by a signal; the rounds not counted above did not run, or did not run to the end. |
-| `total_ops` | number | Operations summed over all rounds, including a round cut short. |
+| `interrupted` | boolean | The run was cut short by a signal; the rounds not counted above did not run, or did not run to the end. `false` if the signal came after the last round had run to its end. |
+| `interrupted_rounds` | number | Rounds a signal ended before their run time was over: 0 or 1. `rounds` minus `passed`, `failed`, `errors` and this is the number of rounds that were never started. |
+| `total_ops` | number | Operations summed over the rounds that ran to the end (`passed` + `failed` + `errors`), the same rounds as `ops_per_sec` and the throttling figures. A round cut short is left out. |
 | `ops_per_sec` | object | `min`, `avg`, `max` over the rounds that ran to the end. |
-| `throttled_periods` | number | Sum of `nr_throttled` deltas from the cgroup's `cpu.stat`. |
-| `throttled_time` | number | Sum of throttled time deltas, in `throttled_time_unit`. |
+| `throttled_periods` | number | Sum of `nr_throttled` deltas from the cgroup's `cpu.stat`, over the rounds that ran to the end. |
+| `throttled_time` | number | Sum of throttled time deltas over the same rounds, in `throttled_time_unit`. |
 | `throttled_time_unit` | string | `us` on cgroup v2, `ns` on v1. |
 
 ### How the reproducer loads the kernel
